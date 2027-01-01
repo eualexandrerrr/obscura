@@ -3121,6 +3121,7 @@ impl PreparedRender {
             .layout
             .inline_fragments
             .get(&id)
+            .filter(|pieces| !pieces.is_empty())
             .cloned()
             .or_else(|| self.layout.rects.get(&id).copied().map(|rect| vec![rect]))?;
         let movement = self.root_only_movement_for(id, requested_scroll);
@@ -3154,6 +3155,7 @@ impl PreparedRender {
             .layout
             .inline_fragments
             .get(&id)
+            .filter(|pieces| !pieces.is_empty())
             .cloned()
             .or_else(|| self.layout.rects.get(&id).copied().map(|rect| vec![rect]))?;
         let movement = scroll.movement_for(id);
@@ -6388,6 +6390,15 @@ fn paint_laid_dom_scrolled(
         if let Some(items) = laid.word_ifc_items.get(&nid) {
             let offset = scroll_state.translation_for(laid, nid);
             for &item in items {
+                let hidden = match laid.generated_words.get(&item) {
+                    Some(crate::dom::GeneratedBoxKind::Before) => style.before_pseudo.as_deref(),
+                    Some(crate::dom::GeneratedBoxKind::After) => style.after_pseudo.as_deref(),
+                    None => None,
+                }
+                .is_some_and(|pseudo| pseudo.effectively_invisible);
+                if hidden {
+                    continue;
+                }
                 laid.text_engine.paint_item_with_clip_mask_scaled_for_print(
                     item,
                     &mut pixmap,
@@ -11017,7 +11028,7 @@ fn paint_positioned_pseudo(
     image_cache: &mut RenderResourceCache,
     raster_scale: f32,
 ) {
-    if style.position != Some(taffy::Position::Absolute) {
+    if style.position != Some(taffy::Position::Absolute) || style.effectively_invisible {
         return;
     }
     let em = style.font_size.unwrap_or(16.0);

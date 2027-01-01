@@ -12047,6 +12047,48 @@ mod tests {
     }
 
     #[test]
+    fn font_face_rules_expose_their_descriptors() {
+        let mut rt = setup_runtime("<html><head><style id='s'>@font-face{font-family:\"Icons\";src:url(data:font/ttf;base64,AA==) format('truetype');font-weight:100 900;font-display:auto} p { color: red }</style></head><body></body></html>");
+        let result = rt
+            .evaluate(
+                r##"(() => {
+                    const sheet = document.getElementById("s").sheet;
+                    const faces = () => [...sheet.cssRules].filter(rule => rule instanceof CSSFontFaceRule);
+                    const [face] = faces();
+                    const authored = face.cssText;
+                    const read = [
+                        face.type, face.parentStyleSheet === sheet,
+                        face.style.fontFamily, face.style.fontWeight, face.style.fontDisplay,
+                        face.style.getPropertyValue("src"), face.cssText === authored,
+                        Object.prototype.toString.call(face),
+                        Object.getOwnPropertyDescriptor(globalThis, "CSSFontFaceRule").enumerable
+                    ];
+                    face.style.fontDisplay = "swap";
+                    const edited = /font-display: swap/.test(sheet.cssRules[0].cssText);
+                    sheet.insertRule("@font-face { font-family: Other; src: url(o.woff2) }", 1);
+                    const inserted = faces().map(rule => rule.style.fontFamily);
+                    sheet.deleteRule(0);
+                    return [read, edited, inserted, faces().length, sheet.cssRules.length];
+                })()"##,
+            )
+            .unwrap();
+        assert_eq!(
+            result,
+            serde_json::json!([
+                [
+                    5, true, "\"Icons\"", "100 900", "auto",
+                    "url(data:font/ttf;base64,AA==) format('truetype')", true,
+                    "[object CSSFontFaceRule]", false
+                ],
+                true,
+                ["\"Icons\"", "Other"],
+                1,
+                2
+            ])
+        );
+    }
+
+    #[test]
     fn new_dom_interfaces_have_browser_shapes() {
         let mut rt = setup_runtime("<html><head><style id='s'>@media all { p { color: red } }</style></head><body></body></html>");
         let result = rt

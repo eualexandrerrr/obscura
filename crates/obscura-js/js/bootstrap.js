@@ -72,7 +72,7 @@ const __obscuraCore = globalThis.Deno.core;
     'DOMImplementation', 'Navigator', 'PluginArray', 'Plugin', 'MimeType', 'MimeTypeArray',
     'Animation', 'KeyframeEffect', 'DocumentTimeline',
     'Text', 'Comment', 'CDATASection', 'ProcessingInstruction', 'CharacterData',
-    'CSSStyleDeclaration', 'CSSRule', 'CSSStyleRule', 'CSSGroupingRule',
+    'CSSStyleDeclaration', 'CSSRule', 'CSSStyleRule', 'CSSFontFaceRule', 'CSSGroupingRule',
     'CSSRuleList', 'StyleSheet', 'StyleSheetList', 'CSSStyleSheet',
     'DOMStringMap', 'DOMTokenList', 'NamedNodeMap', 'Screen', 'NetworkInformation',
     'MessageChannel', 'MessagePort', 'BroadcastChannel', 'CustomElementRegistry',
@@ -12121,6 +12121,40 @@ class CSSStyleRule extends CSSRule {
   }
 }
 
+// Font loaders find their own faces by walking cssRules for this class. The
+// descriptors are parsed on first use because `src` can hold a whole font, and
+// the authored text is kept until a script changes a descriptor.
+class CSSFontFaceRule extends CSSRule {
+  constructor(cssText = "") {
+    super(cssText, CSSRule.FONT_FACE_RULE);
+    this._style = null;
+    this._edited = false;
+  }
+  get style() {
+    if (this._style) return this._style;
+    const text = this._cssText;
+    const declaration = new CSSStyleDeclaration(null, () => {
+      this._edited = true;
+      this.parentStyleSheet?._ruleChanged(undefined, true);
+    });
+    // Descriptors share names with properties but not their grammar, so they
+    // skip the property validation applied to style rules.
+    for (const part of _splitCssDeclarations(text.slice(text.indexOf("{") + 1, -1))) {
+      const colon = part.indexOf(":");
+      const name = part.slice(0, colon).replace(/\/\*[\s\S]*?\*\//g, "").trim().toLowerCase();
+      const value = part.slice(colon + 1).trim();
+      if (colon > 0 && name && value) declaration._props[name] = value;
+    }
+    declaration._loaded = true;
+    return this._style = _styleProxy(declaration);
+  }
+  [_cssRuleSerializer]() {
+    if (!this._edited) return this._cssText;
+    const declarations = this._style.cssText;
+    return `@font-face {${declarations ? " " + declarations : ""} }`;
+  }
+}
+
 // Split only the stylesheet's top-level rules. The renderer remains the CSS
 // parser of record; this scanner exists to expose the live CSSOM rule list and
 // deliberately preserves unfamiliar at-rules as opaque CSSRule objects.
@@ -12182,6 +12216,7 @@ function _splitTopLevelCssRules(value) {
 function _cssRuleFromText(text) {
   const trimmed = String(text || "").trim();
   if (!trimmed) return null;
+  if (/^@font-face\s*\{/i.test(trimmed) && trimmed.endsWith("}")) return new CSSFontFaceRule(trimmed);
   if (trimmed[0] === "@") return _cssConditionRuleFromText(trimmed) || new CSSRule(trimmed, 0);
   const open = trimmed.indexOf("{");
   if (open <= 0 || !trimmed.endsWith("}")) return null;
@@ -12304,7 +12339,7 @@ class CSSMediaRule extends CSSConditionRule {
   }
 }
 class CSSSupportsRule extends CSSConditionRule {}
-for (const RuleClass of [CSSRule, CSSStyleRule, CSSGroupingRule, CSSConditionRule, CSSMediaRule, CSSSupportsRule]) {
+for (const RuleClass of [CSSRule, CSSStyleRule, CSSFontFaceRule, CSSGroupingRule, CSSConditionRule, CSSMediaRule, CSSSupportsRule]) {
   Object.defineProperty(RuleClass.prototype, Symbol.toStringTag, { value: RuleClass.name, configurable: true });
 }
 
@@ -12682,6 +12717,7 @@ Object.defineProperty(Element.prototype, "sheet", {
 });
 globalThis.CSSRule = CSSRule;
 globalThis.CSSStyleRule = CSSStyleRule;
+globalThis.CSSFontFaceRule = CSSFontFaceRule;
 globalThis.CSSGroupingRule = CSSGroupingRule;
 globalThis.CSSConditionRule = CSSConditionRule;
 globalThis.CSSMediaRule = CSSMediaRule;
