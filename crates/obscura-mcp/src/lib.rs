@@ -547,7 +547,8 @@ fn handle_tools_list(id: Value, slim: bool) -> RpcResponse {
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "max_chars": { "type": "number", "description": "Truncate to this many characters (default 4000)" }
+                        "max_chars": { "type": "number", "description": "Truncate to this many characters (default 4000)" },
+                        "selector": { "type": "string", "description": "Read only the first element matching this CSS selector, e.g. 'main' to skip menus" }
                     }
                 }
             },
@@ -1121,7 +1122,9 @@ fn tool_snapshot(args: &Value, state: &mut BrowserState) -> Result<String, Strin
     if shown < lines.len() {
         content.push_str(&format!("...({} controls omitted; use browser_interactive_elements)\n", lines.len() - shown));
     }
-    content.push_str(&truncate(body_text.trim(), remaining));
+    // Nested blocks each end their own line; blank ones carry nothing.
+    let body_lines: Vec<&str> = body_text.lines().map(str::trim).filter(|line| !line.is_empty()).collect();
+    content.push_str(&truncate(&body_lines.join("\n"), remaining));
     Ok(format!("URL: {url}\nTitle: {title}\n\n{content}"))
 }
 
@@ -1424,7 +1427,19 @@ fn tool_markdown(args: &Value, state: &mut BrowserState) -> Result<String, Strin
     let max_chars = args.get("max_chars").and_then(Value::as_u64).map(|n| n as usize)
         .unwrap_or(DEFAULT_TEXT_LIMIT);
     let page = state.page_mut();
-    let result = evaluate_tool_script(page, obscura_browser::HTML_TO_MARKDOWN_JS)?;
+    let result = match args.get("selector").and_then(Value::as_str) {
+        None => evaluate_tool_script(page, obscura_browser::HTML_TO_MARKDOWN_JS)?,
+        Some(selector) => {
+            let root = format!("document.querySelector({})", serde_json::to_string(selector).unwrap());
+            let found = evaluate_tool_script(page, &format!("!!{root}"))?;
+            if found.as_bool() != Some(true) {
+                return Err(format!("Element not found: {selector}"));
+            }
+            let script = obscura_browser::HTML_TO_MARKDOWN_JS
+                .replace("document.body || document.documentElement", &root);
+            evaluate_tool_script(page, &script)?
+        }
+    };
     let md = result.as_str().unwrap_or_default();
     Ok(truncate(md, max_chars))
 }
@@ -2607,6 +2622,15 @@ mod tests {
         let empty = tool_snapshot(&json!({"max_chars":0}), &mut state).unwrap();
         assert!(!empty.lines().any(|line| line.starts_with("ref=")));
         assert!(empty.chars().count() < 800);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn markdown_can_read_one_part_of_the_page() {
+        let mut state = BrowserState::new(None, None, false);
+        tool_navigate(&json!({"url":"data:text/html,<nav>menu</nav><main><h1>Title</h1><p>Text</p></main>"}), &mut state).await.unwrap();
+        assert_eq!(tool_markdown(&json!({"selector":"main"}), &mut state).unwrap(), "# Title\n\nText");
+        assert!(tool_markdown(&json!({}), &mut state).unwrap().starts_with("menu"));
+        assert!(tool_markdown(&json!({"selector":"#none"}), &mut state).unwrap_err().contains("#none"));
     }
 
     #[tokio::test(flavor = "current_thread")]

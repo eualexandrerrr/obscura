@@ -6,18 +6,38 @@
 /// Must be evaluated against a Page that has a fully-bootstrapped JS runtime.
 pub const HTML_TO_MARKDOWN_JS: &str = r#"
 (function() {
+    // Source indentation is not content: outside <pre> a run of white space
+    // is one space, as it is on the rendered page.
+    function text(node) {
+        var t = node.textContent || '';
+        if (!/[\t\n\f\r]|  /.test(t)) return t;
+        var parent = node.parentNode;
+        if (parent && parent.closest && parent.closest('pre')) return t;
+        return t.replace(/[ \t\n\f\r]+/g, ' ');
+    }
+    function hidden(el) {
+        try { return getComputedStyle(el).display === 'none'; } catch (e) { return false; }
+    }
+    function tidy(md) {
+        return md.split(/(\n```\n[\s\S]*?\n```\n)/).map(function(part, i) {
+            if (i % 2) return part;
+            return part.replace(/[ \t]+\n/g, '\n').replace(/\n[ \t]+/g, '\n');
+        }).join('');
+    }
     function toMd(el, depth, children, cells) {
         if (!el) return '';
-        if (el.nodeType === 3) return el.textContent || '';
+        if (el.nodeType === 3) return text(el);
         if (el.nodeType !== 1) return '';
+        if (depth !== -1 && hidden(el)) return '';
         // Keep ordinary pages on the recursive fast path, with a bounded stack.
+        // Computed styles walk the ancestors, so deeper boxes are not checked.
         if (depth === 128) {
             var stack = [{ node: el, kids: el.childNodes || [], index: 0, children: '', cells: [] }];
             while (stack.length) {
                 var frame = stack[stack.length - 1];
                 if (frame.index < frame.kids.length) {
                     var child = frame.kids[frame.index++];
-                    if (child.nodeType === 3) frame.children += child.textContent || '';
+                    if (child.nodeType === 3) frame.children += text(child);
                     else if (child.nodeType === 1) stack.push({ node: child, kids: child.childNodes || [], index: 0, children: '', cells: [] });
                     continue;
                 }
@@ -86,7 +106,7 @@ pub const HTML_TO_MARKDOWN_JS: &str = r#"
     }
     var body = document.body || document.documentElement;
     var md = toMd(body, 0);
-    md = md.replace(/\n{3,}/g, '\n\n').trim();
+    md = tidy(md).replace(/\n{3,}/g, '\n\n').trim();
     return md;
 })()
 "#;

@@ -30307,6 +30307,13 @@ mod tests {
     }
 
     #[test]
+    fn test_html_to_markdown_drops_source_indentation_and_hidden_boxes() {
+        let mut rt = setup_runtime("<html><body>\n\t\t<div>\n\t\t\t<div>\n\t<p>One\n\t\ttwo <b>three</b></p>\n\n  </div>\n   \n</div>\n\t<p style=\"display:none\">menu</p><pre>a\n\n\n  b</pre></body></html>");
+        assert_eq!(rt.evaluate(crate::HTML_TO_MARKDOWN_JS).unwrap(),
+            serde_json::json!("One two **three**\n\n```\na\n\n  b\n```"));
+    }
+
+    #[test]
     fn test_html_to_markdown_deep_tables() {
         let mut rt = setup_runtime("<html><body></body></html>");
         rt.evaluate(r#"(() => {
