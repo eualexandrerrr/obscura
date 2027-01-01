@@ -6,7 +6,7 @@
 //! height. Block and flex structure, plus explicit sizes and box model, are
 //! correct.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use obscura_dom::tree::{DomTree, Node, NodeId};
@@ -14484,6 +14484,13 @@ fn defer_cyclic_flex_inline_sizes(
             && matches!(source, DeferredCyclicInlineSource::Percent(_)))
         .then(|| definite_row_flex_intrinsic_width(tree, id, styles))
         .flatten();
+        // A button is sized by its contents, so it behaves as `auto` like any
+        // other box instead of vanishing like an image.
+        let button = tree
+            .with_node(id, |node| {
+                node.as_element().is_some_and(|name| name.local.as_ref() == "button")
+            })
+            .unwrap_or(false);
         if let Some(style) = styles.get_mut(&id) {
             // A cyclic percentage preferred size uses the container's
             // max-content contribution. Preserve that contribution for a
@@ -14515,7 +14522,7 @@ fn defer_cyclic_flex_inline_sizes(
                 0 => style.width = if definite_row_width.is_some()
                     || (style.is_table_box && style.table_layout_fixed)
                     || style.replaced_intrinsic.is_some() || style.has_replaced_sizing
-                    || (style.is_replaced_box && !(style.intrinsic_size.is_some()
+                    || (style.is_replaced_box && !button && !(style.intrinsic_size.is_some()
                         && tree.with_node(id, native_control_percentage_uses_intrinsic).unwrap_or(false)))
                 {
                     intrinsic
@@ -14675,105 +14682,133 @@ where
     // ReflowInputs. Mirror that ordering by fixing every affected flex item,
     // restoring percentages that Taffy can resolve natively, and laying out
     // once before resolving functional sizes.
-    let flex_items: HashSet<NodeId> = deferred.iter().map(|entry| entry.flex_item).collect();
-    for flex_item in flex_items {
-        let Some(&taffy_id) = taffy_by_dom.get(&flex_item) else {
-            continue;
-        };
-        let Ok(layout) = taffy_tree.layout(taffy_id) else {
-            continue;
-        };
-        let Some(style) = styles.get(&flex_item) else {
-            continue;
-        };
-        let horizontal_edges =
-            style.padding.left + style.padding.right + style.border.left + style.border.right;
-        let mut used_declaration = if style.box_sizing == crate::BoxSizing::ContentBox {
-            (layout.size.width - horizontal_edges).max(0.0)
-        } else {
-            layout.size.width
-        };
-        // A content-sized flex item (auto width, auto basis) whose only
-        // definite inline content was a cyclic-percentage image measured 0
-        // during the intrinsic pass: the deferred preferred width collapsed
-        // the item, and every restored percentage under it then resolved
-        // against that 0 (a `width:100%` image laid out 0x0 and never
-        // painted, #698). CSS Sizing contributes the replaced element's
-        // natural inline size instead, so lift such an item to its deferred
-        // images' natural width before pinning. An item with a definite
-        // width or flex-basis keeps its already-correct measurement.
-        if style.width == crate::Dimension::Auto && style.flex_basis == crate::Dimension::Auto
-            && style.flex_basis_calc.is_none()
-        {
-            let natural_floor = deferred
-                .iter()
-                .filter(|entry| entry.flex_item == flex_item && entry.slot == 0)
-                .filter(|entry| !leaves_flow_before(tree, entry.node, flex_item, styles))
-                .filter_map(|entry| styles.get(&entry.node))
-                .filter_map(|style| style.replaced_intrinsic)
-                .filter_map(|metadata| metadata.natural_size())
-                .map(|(width, _)| width)
-                .filter(|width| width.is_finite() && *width > 0.0)
-                .fold(0.0_f32, f32::max);
-            used_declaration = used_declaration.max(natural_floor);
-        }
-        if let Ok(current) = taffy_tree.style(taffy_id) {
-            let mut fixed = current.clone();
-            fixed.size.width = taffy::Dimension::length(used_declaration);
-            let _ = taffy_tree.set_style(taffy_id, fixed);
-        }
-    }
-
-    // Once the flex item's used inline size is definite, plain percentages are
-    // no longer cyclic. Keep them typed in Taffy instead of flattening them to
-    // pixels so later ancestor changes (including fit-content) automatically
-    // propagate through nested 100%/400% descendants.
+    //
+    // A fixed-layout table whose own width is deferred has empty columns in
+    // this preliminary layout, and so has every flex item in its cells. Settle
+    // such items only after the relayout that shares out the table's width.
+    let fixed_tables: HashSet<NodeId> = deferred
+        .iter()
+        .filter(|entry| entry.slot == 0)
+        .map(|entry| entry.node)
+        .filter(|node| {
+            styles
+                .get(node)
+                .is_some_and(|style| style.is_table_box && style.table_layout_fixed)
+        })
+        .collect();
+    let mut groups: BTreeMap<usize, Vec<&DeferredCyclicInlineSize>> = BTreeMap::new();
     for entry in deferred {
-        let DeferredCyclicInlineSource::Percent(percent) = &entry.source else {
-            continue;
-        };
-        let mut restore_maximum = None;
-        if let Some(style) = styles.get_mut(&entry.node) {
-            let value = crate::Dimension::Percent(*percent);
-            match entry.slot {
-                0 => {
-                    style.width = value;
-                    // The measured-leaf build encodes a percentage or fixed
-                    // maximum inline size as `min(preferred, maximum)`, and
-                    // the preferred width it sampled was the deferred zero:
-                    // a permanent 0px cap. Restore the authored maximum
-                    // alongside the width so the final layout resolves both
-                    // against the pinned flex item (#698).
-                    restore_maximum = Some(match style.max_width {
-                        crate::Dimension::Percent(maximum) => taffy::Dimension::percent(maximum),
-                        crate::Dimension::Px(maximum) => taffy::Dimension::length(maximum.max(0.0)),
-                        _ => taffy::Dimension::auto(),
-                    });
-                }
-                2 => style.min_width = value,
-                4 => style.max_width = value,
-                _ => unreachable!(),
+        let mut depth = 0usize;
+        if !fixed_tables.is_empty() {
+            let mut current = Some(entry.flex_item);
+            while let Some(node) = current {
+                depth += usize::from(fixed_tables.contains(&node));
+                current = rendered_parent(tree, node);
             }
         }
-        let Some(&taffy_id) = taffy_by_dom.get(&entry.node) else {
-            continue;
-        };
-        if let Ok(current) = taffy_tree.style(taffy_id) {
-            let mut restored = current.clone();
-            let value = taffy::Dimension::percent(*percent);
-            match entry.slot {
-                0 => restored.size.width = value,
-                2 => restored.min_size.width = value,
-                4 => restored.max_size.width = value,
-                _ => unreachable!(),
-            }
-            if let Some(maximum) = restore_maximum {
-                restored.max_size.width = maximum;
-            }
-            let _ = taffy_tree.set_style(taffy_id, restored);
-        }
+        groups.entry(depth).or_default().push(entry);
     }
-    relayout(taffy_tree, styles, DeferredFlexReflowPhase::Layout);
+    for group in groups.into_values() {
+        let flex_items: HashSet<NodeId> = group.iter().map(|entry| entry.flex_item).collect();
+        for flex_item in flex_items {
+            let Some(&taffy_id) = taffy_by_dom.get(&flex_item) else {
+                continue;
+            };
+            let Ok(layout) = taffy_tree.layout(taffy_id) else {
+                continue;
+            };
+            let Some(style) = styles.get(&flex_item) else {
+                continue;
+            };
+            let horizontal_edges =
+                style.padding.left + style.padding.right + style.border.left + style.border.right;
+            let mut used_declaration = if style.box_sizing == crate::BoxSizing::ContentBox {
+                (layout.size.width - horizontal_edges).max(0.0)
+            } else {
+                layout.size.width
+            };
+            // A content-sized flex item (auto width, auto basis) whose only
+            // definite inline content was a cyclic-percentage image measured 0
+            // during the intrinsic pass: the deferred preferred width collapsed
+            // the item, and every restored percentage under it then resolved
+            // against that 0 (a `width:100%` image laid out 0x0 and never
+            // painted, #698). CSS Sizing contributes the replaced element's
+            // natural inline size instead, so lift such an item to its deferred
+            // images' natural width before pinning. An item with a definite
+            // width or flex-basis keeps its already-correct measurement.
+            if style.width == crate::Dimension::Auto && style.flex_basis == crate::Dimension::Auto
+                && style.flex_basis_calc.is_none()
+            {
+                let natural_floor = group
+                    .iter()
+                    .filter(|entry| entry.flex_item == flex_item && entry.slot == 0)
+                    .filter(|entry| !leaves_flow_before(tree, entry.node, flex_item, styles))
+                    .filter_map(|entry| styles.get(&entry.node))
+                    .filter_map(|style| style.replaced_intrinsic)
+                    .filter_map(|metadata| metadata.natural_size())
+                    .map(|(width, _)| width)
+                    .filter(|width| width.is_finite() && *width > 0.0)
+                    .fold(0.0_f32, f32::max);
+                used_declaration = used_declaration.max(natural_floor);
+            }
+            if let Ok(current) = taffy_tree.style(taffy_id) {
+                let mut fixed = current.clone();
+                fixed.size.width = taffy::Dimension::length(used_declaration);
+                let _ = taffy_tree.set_style(taffy_id, fixed);
+            }
+        }
+
+        // Once the flex item's used inline size is definite, plain percentages are
+        // no longer cyclic. Keep them typed in Taffy instead of flattening them to
+        // pixels so later ancestor changes (including fit-content) automatically
+        // propagate through nested 100%/400% descendants.
+        for &entry in &group {
+            let DeferredCyclicInlineSource::Percent(percent) = &entry.source else {
+                continue;
+            };
+            let mut restore_maximum = None;
+            if let Some(style) = styles.get_mut(&entry.node) {
+                let value = crate::Dimension::Percent(*percent);
+                match entry.slot {
+                    0 => {
+                        style.width = value;
+                        // The measured-leaf build encodes a percentage or fixed
+                        // maximum inline size as `min(preferred, maximum)`, and
+                        // the preferred width it sampled was the deferred zero:
+                        // a permanent 0px cap. Restore the authored maximum
+                        // alongside the width so the final layout resolves both
+                        // against the pinned flex item (#698).
+                        restore_maximum = Some(match style.max_width {
+                            crate::Dimension::Percent(maximum) => taffy::Dimension::percent(maximum),
+                            crate::Dimension::Px(maximum) => taffy::Dimension::length(maximum.max(0.0)),
+                            _ => taffy::Dimension::auto(),
+                        });
+                    }
+                    2 => style.min_width = value,
+                    4 => style.max_width = value,
+                    _ => unreachable!(),
+                }
+            }
+            let Some(&taffy_id) = taffy_by_dom.get(&entry.node) else {
+                continue;
+            };
+            if let Ok(current) = taffy_tree.style(taffy_id) {
+                let mut restored = current.clone();
+                let value = taffy::Dimension::percent(*percent);
+                match entry.slot {
+                    0 => restored.size.width = value,
+                    2 => restored.min_size.width = value,
+                    4 => restored.max_size.width = value,
+                    _ => unreachable!(),
+                }
+                if let Some(maximum) = restore_maximum {
+                    restored.max_size.width = maximum;
+                }
+                let _ = taffy_tree.set_style(taffy_id, restored);
+            }
+        }
+        relayout(taffy_tree, styles, DeferredFlexReflowPhase::Layout);
+    }
 
     // Shrink-to-fit ancestors must be finalized while functional descendant
     // widths still have their intrinsic-neutral declarations. Flattening a
@@ -24269,6 +24304,44 @@ mod tests {
         let laid = layout_dom(&tree, (800.0, 200.0));
         let y = |id: &str| laid.rects[&tree.get_element_by_id(id).unwrap()].y;
         assert!((y("sup") - y("plain") + 6.0).abs() < 0.6, "{} {}", y("sup"), y("plain"));
+    }
+
+    #[test]
+    fn full_width_button_in_a_flex_item_keeps_its_contents_width() {
+        let tree = parse_html(
+            r#"<style>html,body{margin:0}.row{display:flex;width:800px}
+               button,.box{display:flex;width:100%;box-sizing:border-box;border:1px solid;
+                 padding:0 12px;height:32px;font:14px/20px sans-serif}
+               i{display:block;width:16px;height:16px}</style>
+               <div class="row"><div id="a"><button id="button"><i></i><span>main</span></button></div></div>
+               <div class="row"><div id="b"><div id="box" class="box"><i></i><span>main</span></div></div></div>"#,
+        );
+        let laid = layout_dom(&tree, (800.0, 200.0));
+        let width = |id: &str| laid.rects[&tree.get_element_by_id(id).unwrap()].width;
+        assert!(width("a") > 60.0, "{}", width("a"));
+        for id in ["a", "b", "box"] {
+            assert!((width("button") - width(id)).abs() < 1.1, "{id}: {} {}", width(id), width("button"));
+        }
+    }
+
+    #[test]
+    fn clipped_name_in_a_deferred_fixed_table_is_not_empty() {
+        let tree = parse_html(
+            r#"<style>html,body{margin:0}.row{display:flex}#host{width:800px}#main{flex:1}
+               table{width:100%;table-layout:fixed;border-collapse:collapse}td{padding:0}
+               i{display:block;width:16px;height:16px;flex-shrink:0}
+               .clip{overflow:hidden}
+               .name{display:inline-block;max-width:100%;overflow:hidden;white-space:nowrap}
+               b{display:inline-block;width:40px;height:10px}</style>
+               <div id="host" class="row"><div id="main"><table><tr><td><div class="row"><i></i>
+                 <div id="clip" class="clip"><div id="name" class="name"><b></b></div></div>
+               </div></td><td id="other">x</td></tr></table></div></div>"#,
+        );
+        let laid = layout_dom(&tree, (800.0, 200.0));
+        let rect = |id: &str| laid.rects[&tree.get_element_by_id(id).unwrap()];
+        assert!((rect("clip").width - 40.0).abs() < 0.1, "{:?}", rect("clip"));
+        assert!((rect("name").width - 40.0).abs() < 0.1, "{:?}", rect("name"));
+        assert!((rect("other").x - 400.0).abs() < 0.1, "{:?}", rect("other"));
     }
 
     #[test]

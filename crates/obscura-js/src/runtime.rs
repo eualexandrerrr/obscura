@@ -1022,7 +1022,7 @@ impl ObscuraJsRuntime {
             // locale the other surfaces claim (#734). This is process-global.
             // Set it under the first-creation lock, before parallel restorations.
             if !ISOLATE_INITIALIZED.load(std::sync::atomic::Ordering::Relaxed) {
-                deno_core::v8::icu::set_default_locale("en-US");
+                deno_core::v8::icu::set_default_locale(obscura_net::default_locale());
             }
 
             let mut runtime = JsRuntime::new(RuntimeOptions {

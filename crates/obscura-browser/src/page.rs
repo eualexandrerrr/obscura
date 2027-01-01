@@ -2222,7 +2222,7 @@ impl Page {
     pub fn set_locale_override(&mut self, locale: Option<String>) {
         self.locale_override = locale.filter(|locale| !locale.is_empty());
         if let Some(js) = &mut self.js {
-            js.set_locale(self.locale_override.as_deref().unwrap_or("en-US"));
+            js.set_locale(self.locale_override.as_deref().unwrap_or(obscura_net::default_locale()));
         }
     }
 
@@ -2593,7 +2593,11 @@ impl Page {
         let (session_history, session_index) = self.predicted_session_history(history_urls);
         rt.set_session_history(session_history, session_index, session_index);
 
-        let locale = self.locale_override.as_deref();
+        let default_locale = obscura_net::default_locale();
+        let locale = self
+            .locale_override
+            .as_deref()
+            .or((default_locale != obscura_net::FALLBACK_LOCALE).then_some(default_locale));
         let geolocation = env_geolocation();
         let set_default_navigator = |rt: &mut ObscuraJsRuntime| {
             let ua = self.http_client.user_agent.try_read().ok();

@@ -264,6 +264,14 @@ blocking enabled. Non-stealth transport settings and SSRF protection are unchang
 OBSCURA_BLOCK_TRACKERS=0 obscura --stealth fetch https://example.com
 ```
 
+### `OBSCURA_LANG`
+
+The language pages start with, as a BCP 47 tag (default `en-US`). It sets `navigator.language`, `Intl` and the `Accept-Language` header. An invalid tag is ignored, and CDP locale overrides still win.
+
+```bash
+OBSCURA_LANG=pt-BR obscura serve
+```
+
 ### `OBSCURA_TIMEZONE`
 
 Pins the process timezone before V8/ICU reads it, so `Date` (`getTimezoneOffset`, `toString`) and `Intl.DateTimeFormat` report one consistent zone. Default `Europe/Berlin`. Set it to match the exit IP's region.

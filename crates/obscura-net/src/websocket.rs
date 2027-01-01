@@ -318,7 +318,7 @@ impl crate::StealthHttpClient {
         set("pragma", "no-cache");
         set("cache-control", "no-cache");
         set("accept-encoding", "gzip, deflate, br, zstd");
-        set("accept-language", "en-US,en;q=0.9");
+        set("accept-language", &crate::default_accept_language());
         for (name, value) in self.extra_headers.read().await.iter() {
             let handshake = HeaderName::from_bytes(name.as_bytes()).is_ok_and(|name| is_handshake_header(&name));
             if !handshake {
