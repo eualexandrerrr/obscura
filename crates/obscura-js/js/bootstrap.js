@@ -5941,7 +5941,12 @@ class Element extends Node {
   }
   focus() {
     const previous = globalThis.__obscura_focused || null;
-    if (previous === this) return;
+    if (previous === this) {
+      // Each document keeps its own active element, so refocusing it can still
+      // take the keyboard back from another frame.
+      __obscuraCore.ops.op_set_focused(this._nid, _realmFrameId);
+      return;
+    }
     if (previous) {
       _dispatchDomEvent(previous, globalThis.__obscura_markTrusted(new FocusEvent('blur', { relatedTarget: this })));
       _dispatchDomEvent(previous, globalThis.__obscura_markTrusted(new FocusEvent('focusout', { bubbles: true, composed: true, relatedTarget: this })));

@@ -276,6 +276,15 @@ pub struct ResourceRequest {
     pub download_max_bytes: Option<usize>,
 }
 
+/// Classic and module scripts share the JS `fetch()` cap. Single-bundle web
+/// apps ship scripts past 32 MiB, and a refused bundle leaves a blank page.
+fn script_max_body_bytes() -> usize {
+    std::env::var("OBSCURA_FETCH_MAX_BODY_BYTES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(100 * 1024 * 1024)
+}
+
 impl ResourceRequest {
     /// Navigate with metadata and cookie context derived from the owning document.
     pub fn navigation_from_document(initiator: &Url) -> Self {
@@ -321,7 +330,8 @@ impl ResourceRequest {
             credentials,
             max_response_bytes: match resource_type {
                 ResourceType::Stylesheet | ResourceType::Font => 16 * 1024 * 1024,
-                ResourceType::Script | ResourceType::Other => 32 * 1024 * 1024,
+                ResourceType::Script => script_max_body_bytes(),
+                ResourceType::Other => 32 * 1024 * 1024,
                 ResourceType::Document
                 | ResourceType::Image
                 | ResourceType::Xhr
@@ -345,10 +355,7 @@ impl ResourceRequest {
             // OBSCURA_FETCH_MAX_BODY_BYTES (the fetch()/XHR override from #581)
             // also raises this cap: a large SPA bundle otherwise dies silently
             // at 32 MiB while fetch() of the same URL succeeds (#849).
-            max_response_bytes: std::env::var("OBSCURA_FETCH_MAX_BODY_BYTES")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(32 * 1024 * 1024),
+            max_response_bytes: script_max_body_bytes(),
             download_max_bytes: None,
         }
     }
@@ -3084,8 +3091,8 @@ mod ssrf_tests {
         std::env::remove_var("OBSCURA_FETCH_MAX_BODY_BYTES");
         assert_eq!(
             ResourceRequest::module_script(&u, &u).max_response_bytes,
-            32 * 1024 * 1024,
-            "default module cap stays 32 MiB"
+            100 * 1024 * 1024,
+            "default module cap matches fetch()"
         );
 
         std::env::set_var("OBSCURA_FETCH_MAX_BODY_BYTES", "134217728");
@@ -3094,12 +3101,17 @@ mod ssrf_tests {
             128 * 1024 * 1024,
             "the env override must reach the module-script cap"
         );
+        assert_eq!(
+            ResourceRequest::subresource(ResourceType::Script, &u).max_response_bytes,
+            128 * 1024 * 1024,
+            "classic scripts share the module-script cap"
+        );
 
         // Garbage stays on the default rather than panicking.
         std::env::set_var("OBSCURA_FETCH_MAX_BODY_BYTES", "not-a-number");
         assert_eq!(
             ResourceRequest::module_script(&u, &u).max_response_bytes,
-            32 * 1024 * 1024,
+            100 * 1024 * 1024,
         );
         std::env::remove_var("OBSCURA_FETCH_MAX_BODY_BYTES");
     }

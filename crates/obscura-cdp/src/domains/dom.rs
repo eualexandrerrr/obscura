@@ -303,6 +303,69 @@ fn resolve_node_id(page: &mut Page, params: &Value) -> Result<u64, String> {
     Err("nodeId, backendNodeId, or objectId required".to_string())
 }
 
+/// Resolve a node together with the document that owns it. Node numbers are
+/// local to each document, so a child-frame node looked up in the page would
+/// silently name an unrelated element. Frame `0` is the page itself.
+fn resolve_node_target(page: &mut Page, params: &Value) -> Result<(u32, u64), String> {
+    if let Some(id) = frame_backend_id(params) {
+        return with_frame_node(page, id, |_, frame, node| (frame, u64::from(node.raw())));
+    }
+    if params.get("nodeId").and_then(Value::as_u64).is_none()
+        && params.get("backendNodeId").and_then(Value::as_u64).is_none() {
+        if let (Some(oid), Some(js)) = (params.get("objectId").and_then(Value::as_str), page.js.as_mut()) {
+            return js.with_remote_dom_node(oid, |_, node, frame, _, _| (frame, u64::from(node.raw())));
+        }
+    }
+    resolve_node_id(page, params).map(|node| (0, node))
+}
+
+/// Run `function(el)` on a node inside its own document.
+fn call_on_node(page: &mut Page, frame: u32, node: u64, function: &str) -> Value {
+    let Some(js) = page.js.as_mut() else { return Value::Null };
+    js.evaluate_in_frame(frame, &format!(
+        "(function() {{ var el = globalThis.__obscura_wrapNode({node}); \
+         return el ? ({function})(el) : null; }})()"))
+        .unwrap_or_else(|error| {
+            tracing::debug!("DOM node call failed: {error}");
+            Value::Null
+        })
+}
+
+/// Distance from the page viewport to a child frame's viewport. CDP reports
+/// every same-process box in page coordinates.
+fn frame_viewport_offset(page: &mut Page, mut frame: u32) -> (f64, f64) {
+    let (mut dx, mut dy) = (0.0, 0.0);
+    while frame != 0 {
+        let Some((parent, owner)) = page.js.as_ref().and_then(|js| js.frame_owner(frame)) else { break };
+        let origin = call_on_node(page, parent, u64::from(owner.raw()), "function(el) {\
+            var r = el.getBoundingClientRect(), s = getComputedStyle(el);\
+            return [r.left + (el.clientLeft || 0) + (parseFloat(s.paddingLeft) || 0),\
+                    r.top + (el.clientTop || 0) + (parseFloat(s.paddingTop) || 0)];\
+        }");
+        dx += origin[0].as_f64().unwrap_or(0.0);
+        dy += origin[1].as_f64().unwrap_or(0.0);
+        frame = parent;
+    }
+    (dx, dy)
+}
+
+/// Border box of a node as a CDP quad in page coordinates, with its size.
+fn node_quad(page: &mut Page, params: &Value) -> Option<([f64; 8], f64, f64)> {
+    let (frame, node) = resolve_node_target(page, params).ok()?;
+    let rect = call_on_node(page, frame, node, "function(el) {\
+        if (typeof el.getBoundingClientRect !== 'function') return null;\
+        var r = el.getBoundingClientRect();\
+        return [r.left, r.top, r.right, r.bottom, r.width, r.height];\
+    }");
+    let n: Vec<f64> = rect.as_array().into_iter().flatten().filter_map(Value::as_f64).collect();
+    let [left, top, right, bottom, width, height] = n[..] else {
+        return Some(([8.0, 8.0, 108.0, 8.0, 108.0, 28.0, 8.0, 28.0], 100.0, 20.0));
+    };
+    let (dx, dy) = frame_viewport_offset(page, frame);
+    let (left, top, right, bottom) = (left + dx, top + dy, right + dx, bottom + dy);
+    Some(([left, top, right, top, right, bottom, left, bottom], width, height))
+}
+
 async fn run_file_input_command(page: &mut Page, function: &str, object_id: Option<&str>,
     specs: Value, validate_only: bool) -> Result<(), String> {
     let specs = serde_json::to_string(&specs).map_err(|error| error.to_string())?;
@@ -784,36 +847,32 @@ async fn handle_native(
         "setAttributeValue" => Ok(json!({})),
         "removeNode" => Ok(json!({})),
         "focus" => {
-            // No layout engine, but obscura's JS focus() sets document.activeElement,
-            // which Input.dispatchKeyEvent targets. CDP clients (browser-use) focus an
-            // input via DOM.focus before typing; without this their keystrokes land on
-            // nothing and the field stays empty.
+            // JS focus() sets the owning document's activeElement, which
+            // Input.dispatchKeyEvent targets. CDP clients (browser-use) focus an
+            // input via DOM.focus before typing; without this their keystrokes
+            // land on nothing and the field stays empty.
             let page = ctx.get_session_page_mut(session_id).ok_or("No page")?;
-            let node_id = resolve_node_id(page, params)?;
-            let code = format!(
-                "(function() {{ var el = globalThis._wrap && globalThis._wrap({0}); \
-                 if (el && typeof el.focus === 'function') {{ el.focus(); return true; }} return false; }})()",
-                node_id
-            );
-            let _ = page.evaluate(&code);
+            let (frame, node) = resolve_node_target(page, params)?;
+            call_on_node(page, frame, node,
+                "function(el) { if (typeof el.focus === 'function') el.focus(); return true; }");
             Ok(json!({}))
         }
         "scrollIntoViewIfNeeded" => {
             let page = ctx.get_session_page_mut(session_id).ok_or("No page")?;
-            let node_id = resolve_node_id(page, params)?;
+            let (mut frame, node) = resolve_node_target(page, params)?;
             // Share the DOM shim's nested-scrollport handling. Fully visible
             // boxes stay put; clipped boxes are centered only where needed.
-            let code = format!(
-                "(function() {{ var el = globalThis._wrap && globalThis._wrap({0}); \
-                 if (!el || typeof el.scrollIntoViewIfNeeded !== 'function') return false; \
-                 el.scrollIntoViewIfNeeded(); return true; }})()",
-                node_id
-            );
-            let did_scroll = page.evaluate(&code).as_bool().unwrap_or(false);
-            if !did_scroll {
-                return Err(format!(
-                    "node {node_id} could not be resolved to a scrollable element"
-                ));
+            let scroll = "function(el) {\
+                if (typeof el.scrollIntoViewIfNeeded !== 'function') return false;\
+                el.scrollIntoViewIfNeeded(); return true; }";
+            if call_on_node(page, frame, node, scroll).as_bool() != Some(true) {
+                return Err(format!("node {node} could not be resolved to a scrollable element"));
+            }
+            // A visible node in an off-screen frame still cannot be clicked.
+            while let Some((parent, owner)) = (frame != 0).then(||
+                page.js.as_ref().and_then(|js| js.frame_owner(frame))).flatten() {
+                call_on_node(page, parent, u64::from(owner.raw()), scroll);
+                frame = parent;
             }
             Ok(json!({}))
         }
@@ -883,65 +942,22 @@ async fn handle_native(
         }
         "getBoxModel" => {
             let page = ctx.get_session_page_mut(session_id).ok_or("No page")?;
-            let node_id = match resolve_node_id(page, params) {
-                Ok(nid) => nid,
-                Err(_) => return Ok(json!(null)),
-            };
-            let code = format!(
-                "(function() {{\
-                    var el = globalThis._wrap && globalThis._wrap({0});\
-                    if (!el || typeof el.getBoundingClientRect !== 'function') return null;\
-                    var r = el.getBoundingClientRect();\
-                    return [r.left, r.top, r.right, r.top, r.right, r.bottom, r.left, r.bottom,\
-                            r.width, r.height];\
-                }})()",
-                node_id
-            );
-            let val = page.evaluate(&code);
-            let (quad, w, h) = if let Some(arr) = val.as_array() {
-                let nums: Vec<f64> = arr.iter().filter_map(|v| v.as_f64()).collect();
-                if nums.len() >= 10 {
-                    let q: Vec<Value> = nums[..8].iter().map(|n| coord_value(*n)).collect();
-                    (q, nums[8], nums[9])
-                } else {
-                    (vec![json!(8),json!(8),json!(108),json!(8),json!(108),json!(28),json!(8),json!(28)], 100.0, 20.0)
-                }
-            } else {
-                (vec![json!(8),json!(8),json!(108),json!(8),json!(108),json!(28),json!(8),json!(28)], 100.0, 20.0)
-            };
+            let Some((quad, width, height)) = node_quad(page, params) else { return Ok(json!(null)) };
+            let quad: Vec<Value> = quad.into_iter().map(coord_value).collect();
             Ok(json!({
                 "model": {
                     "content": quad.clone(),
                     "padding": quad.clone(),
                     "border": quad.clone(),
                     "margin": quad,
-                    "width": coord_value(w), "height": coord_value(h),
+                    "width": coord_value(width), "height": coord_value(height),
                 }
             }))
         }
         "getContentQuads" => {
             let page = ctx.get_session_page_mut(session_id).ok_or("No page")?;
-            let node_id = match resolve_node_id(page, params) {
-                Ok(nid) => nid,
-                Err(_) => return Ok(json!(null)),
-            };
-            let code = format!(
-                "(function() {{\
-                    var el = globalThis._wrap && globalThis._wrap({0});\
-                    if (!el || typeof el.getBoundingClientRect !== 'function') return null;\
-                    var r = el.getBoundingClientRect();\
-                    return [r.left, r.top, r.right, r.top, r.right, r.bottom, r.left, r.bottom];\
-                }})()",
-                node_id
-            );
-            let val = page.evaluate(&code);
-            let quad = if let Some(arr) = val.as_array() {
-                let nums: Vec<f64> = arr.iter().filter_map(|v| v.as_f64()).collect();
-                if nums.len() == 8 { nums.iter().map(|n| coord_value(*n)).collect::<Vec<_>>() }
-                else { vec![json!(8),json!(8),json!(108),json!(8),json!(108),json!(28),json!(8),json!(28)] }
-            } else {
-                vec![json!(8),json!(8),json!(108),json!(8),json!(108),json!(28),json!(8),json!(28)]
-            };
+            let Some((quad, ..)) = node_quad(page, params) else { return Ok(json!(null)) };
+            let quad: Vec<Value> = quad.into_iter().map(coord_value).collect();
             Ok(json!({ "quads": [quad] }))
         }
         _ => Err(format!("Unknown DOM method: {}", method)),

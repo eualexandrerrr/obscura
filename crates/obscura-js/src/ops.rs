@@ -548,6 +548,8 @@ struct CachedTableGeometry {
 }
 
 pub struct ObscuraState {
+    /// Child frame that last took focus; meaningful on the page state only.
+    pub(crate) focused_frame: u32,
     pub dom: Option<DomTree>,
     pub(crate) current_script: Option<NodeId>,
     form_cache_buffer: Option<FormCacheBuffer>,
@@ -938,6 +940,7 @@ impl ObscuraState {
         #[cfg(feature = "render")]
         let (render_resource_tx, render_resource_rx) = tokio::sync::mpsc::unbounded_channel();
         ObscuraState {
+            focused_frame: 0,
             dom: None,
             current_script: None,
             form_cache_buffer: None,
@@ -13122,6 +13125,7 @@ fn op_computed_style(
 #[op2(fast)]
 fn op_set_focused(state: &OpState, nid: u32, frame_id: u32) {
     if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if nid != 0 { frame_state(state, 0).borrow_mut().focused_frame = frame_id; }
         let shared = frame_state(state, frame_id);
         let mut state = shared.borrow_mut();
         let changed = state.dom.as_ref().is_some_and(|dom| {

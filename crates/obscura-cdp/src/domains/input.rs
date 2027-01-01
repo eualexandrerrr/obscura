@@ -137,6 +137,14 @@ fn modifier_flags(modifiers: u64) -> (bool, bool, bool, bool) {
     )
 }
 
+/// Keyboard input goes to the document holding focus, which may be a frame.
+fn evaluate_focused(page: &mut obscura_browser::Page, code: &str) -> Value {
+    let Some(frame) = page.js.as_ref().map(|js| js.focused_frame()).filter(|frame| *frame != 0) else {
+        return page.evaluate(code);
+    };
+    page.js.as_mut().and_then(|js| js.evaluate_in_frame(frame, code).ok()).unwrap_or(Value::Null)
+}
+
 pub async fn handle(
     method: &str,
     params: &Value,
@@ -458,6 +466,9 @@ async fn handle_with_hit_source(
                         shift_key = shift_key,
                     )
             };
+            // The pressed document takes the keyboard even when nothing in it is
+            // focusable; a handler that moves focus elsewhere still wins.
+            if event_type == "mousePressed" { js.set_focused_frame(frame); }
             js.dispatch_mouse_script(frame, &code)?;
             if event_type == "mousePressed" {
                 let id = page.id.clone();
@@ -480,7 +491,7 @@ async fn handle_with_hit_source(
             if let Some(page) = ctx.get_session_page_mut(session_id) {
                 // IME commits snapshot the final caret before beforeinput.
                 // Keyboard insertion instead follows the handler's selection.
-                page.evaluate(&insert_text_js(text, true));
+                evaluate_focused(page, &insert_text_js(text, true));
             }
             Ok(json!({}))
         }
@@ -513,12 +524,12 @@ async fn handle_with_hit_source(
                             code = js_str(code),
                             virtual_key_code = virtual_key_code,
                         );
-                        if page.evaluate(&js).as_bool() == Some(false) {
+                        if evaluate_focused(page, &js).as_bool() == Some(false) {
                             return Ok(json!({}));
                         }
 
                         if !text.is_empty() && text != "\r" && text != "\n" {
-                            page.evaluate(&insert_text_js(text, false));
+                            evaluate_focused(page, &insert_text_js(text, false));
                         }
 
                         if key == "Enter" {
@@ -546,15 +557,15 @@ async fn handle_with_hit_source(
                                 }\
                             })()".replace("$VK", &virtual_key_code.to_string())
                                 .replace("$MODIFIERS", &format!("altKey:{alt_key},ctrlKey:{ctrl_key},metaKey:{meta_key},shiftKey:{shift_key}"));
-                            page.evaluate(&js);
+                            evaluate_focused(page, &js);
                         }
 
                         if key == "Backspace" {
-                            page.evaluate(BACKSPACE_JS);
+                            evaluate_focused(page, BACKSPACE_JS);
                         }
 
                         if key == "Delete" {
-                            page.evaluate(DELETE_JS);
+                            evaluate_focused(page, DELETE_JS);
                         }
                     }
                     "keyUp" => {
@@ -568,11 +579,11 @@ async fn handle_with_hit_source(
                             code = js_str(code),
                             virtual_key_code = virtual_key_code,
                         );
-                        page.evaluate(&js);
+                        evaluate_focused(page, &js);
                     }
                     "char" => {
                         if !text.is_empty() {
-                            page.evaluate(&insert_text_js(text, false));
+                            evaluate_focused(page, &insert_text_js(text, false));
                             // Pump event loop so Angular change detection picks up the input
                             page.settle(50).await;
                         }
@@ -627,7 +638,7 @@ async fn handle_with_hit_source(
             }
             Ok(json!({}))
         }
-        "setIgnoreInputEvents" => Ok(json!({})),
+        "setIgnoreInputEvents" | "setInterceptDrags" => Ok(json!({})),
         _ => Err(format!("Unknown Input method: {}", method)),
     }
 }

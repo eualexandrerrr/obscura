@@ -197,7 +197,7 @@ Values below are non-negative integers. Byte limits use bytes, not MiB.
 
 | Variable | Default | Effect |
 | --- | --- | --- |
-| `OBSCURA_FETCH_MAX_BODY_BYTES` | 104857600 for JS fetch/XHR; 33554432 for modules | Maximum buffered response size. Setting it overrides both defaults. |
+| `OBSCURA_FETCH_MAX_BODY_BYTES` | 104857600 | Maximum buffered response size for JS fetch/XHR, classic scripts, and modules. |
 | `OBSCURA_NETWORK_BODY_BUFFER_ENTRIES` | 128 | Maximum retained response bodies in each page/runtime cache. Zero disables retention. |
 | `OBSCURA_NETWORK_BODY_BUFFER_BYTES` | 2097152 | Largest individual response body retained for CDP retrieval. Zero disables retention; this is not a total-cache byte limit. |
 | `OBSCURA_IO_STREAM_MAX_ENTRIES` | 32 | Maximum open CDP response-body streams per connection. |

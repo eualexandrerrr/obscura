@@ -9,10 +9,6 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: nosso-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
   binario:
     runs-on: ubuntu-22.04

@@ -5289,6 +5289,39 @@ impl ObscuraJsRuntime {
         self.eval_in_realm(&context, script, false).map(|_| ())
     }
 
+    /// Evaluates an expression in the page (`frame == 0`) or in a live child
+    /// frame, returning its JSON value.
+    #[doc(hidden)]
+    pub fn evaluate_in_frame(&mut self, frame: u32, expression: &str) -> Result<serde_json::Value, String> {
+        if frame == 0 { return self.evaluate(expression).map_err(|error| error.to_string()); }
+        let context = {
+            let realms = self.realm_states();
+            let realms = realms.borrow();
+            if realms.frame_timers_active(frame) != Some(true) {
+                return Err("Target frame was detached".into());
+            }
+            realms.context(frame).ok_or("Target frame is unavailable")?
+        };
+        self.begin_javascript_task();
+        let text = self.eval_in_realm(&context, &format!("JSON.stringify({expression})"), true)?;
+        Ok(serde_json::from_str(&text).unwrap_or(serde_json::Value::Null))
+    }
+
+    /// The document receiving keyboard input. A removed frame hands it back to
+    /// the page, as its focused element went away with it.
+    #[doc(hidden)]
+    pub fn focused_frame(&self) -> u32 {
+        let frame = self.state.borrow().focused_frame;
+        if frame != 0 && self.realm_states().borrow().frame_timers_active(frame) == Some(true) {
+            frame
+        } else { 0 }
+    }
+
+    #[doc(hidden)]
+    pub fn set_focused_frame(&mut self, frame: u32) {
+        self.state.borrow_mut().focused_frame = frame;
+    }
+
     #[doc(hidden)]
     pub fn frame_owner(&self, frame_id: u32) -> Option<(u32, NodeId)> {
         self.realm_states().borrow().frame_owner(frame_id)
