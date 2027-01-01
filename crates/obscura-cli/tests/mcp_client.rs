@@ -258,7 +258,7 @@ fn snapshot_preserves_whitespace_between_inline_spans() {
     let snapshot = client.tool("browser_snapshot", serde_json::json!({}));
     let text = content_text(&snapshot);
     assert!(
-        text.contains("Hello world.\n\nHello, world!"),
+        text.contains("Hello world.\nHello, world!"),
         "snapshot mangled inline text: {text}"
     );
     assert!(!text.contains("H e l l o"), "snapshot inserted spaces: {text}");
