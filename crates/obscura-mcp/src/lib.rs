@@ -1058,6 +1058,10 @@ fn truncate(text: &str, max_chars: usize) -> String {
     format!("{head}\n...(truncated, {remaining} more chars)")
 }
 
+/// How long `browser_navigate` waits for the load event once the document is
+/// parsed.
+const LOAD_EVENT_GRACE: std::time::Duration = std::time::Duration::from_secs(8);
+
 async fn tool_navigate(args: &Value, state: &mut BrowserState) -> Result<String, String> {
     let url = args.get("url").and_then(Value::as_str)
         .ok_or("Missing url parameter")?;
@@ -1069,7 +1073,12 @@ async fn tool_navigate(args: &Value, state: &mut BrowserState) -> Result<String,
     }
     let wait_until = args.get("waitUntil").and_then(Value::as_str).unwrap_or("load");
 
-    let condition = obscura_browser::lifecycle::WaitUntil::from_str(wait_until);
+    // An ad or a tracker that never answers can hold the load event for the
+    // whole navigation timeout while the page has long been usable.
+    let wait_for_load = wait_until == "load";
+    let condition = obscura_browser::lifecycle::WaitUntil::from_str(
+        if wait_for_load { "domcontentloaded" } else { wait_until },
+    );
     // A timed-out load can already have replaced the document's arena.
     state.interactive_refs.clear();
     let operator_hints = state.operator_network_hints;
@@ -1085,6 +1094,18 @@ async fn tool_navigate(args: &Value, state: &mut BrowserState) -> Result<String,
             }
             message
         })?;
+
+    if wait_for_load {
+        let deadline = tokio::time::Instant::now() + LOAD_EVENT_GRACE;
+        while tokio::time::Instant::now() < deadline {
+            let loaded = evaluate_tool_script(page, "document.readyState === 'complete'");
+            if !matches!(loaded.as_ref().map(Value::as_bool), Ok(Some(false))) {
+                break;
+            }
+            page.settle(250).await;
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
 
     let summary = format!("Navigated to {} — \"{}\"", page.url_string(), page.title);
     Ok(summary)
@@ -2622,6 +2643,33 @@ mod tests {
         let empty = tool_snapshot(&json!({"max_chars":0}), &mut state).unwrap();
         assert!(!empty.lines().any(|line| line.starts_with("ref=")));
         assert!(empty.chars().count() < 800);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn navigation_does_not_wait_for_a_resource_that_never_answers() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut held = Vec::new();
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = [0u8; 2048];
+                let read = stream.read(&mut request).await.unwrap();
+                if request[..read].starts_with(b"GET / ") {
+                    let body = "<title>Page</title><p>Text</p><img src=/stuck.png>";
+                    stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+                } else {
+                    held.push(stream);
+                }
+            }
+        });
+        std::env::set_var("OBSCURA_ALLOW_PRIVATE_NETWORK", "1");
+        let mut state = BrowserState::new(None, None, false);
+        let started = std::time::Instant::now();
+        tool_navigate(&json!({"url": url}), &mut state).await.unwrap();
+        assert!(started.elapsed() < LOAD_EVENT_GRACE + std::time::Duration::from_secs(5), "{:?}", started.elapsed());
+        assert_eq!(tool_markdown(&json!({"selector":"p"}), &mut state).unwrap(), "Text");
     }
 
     #[tokio::test(flavor = "current_thread")]

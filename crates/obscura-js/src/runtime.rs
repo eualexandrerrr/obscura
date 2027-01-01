@@ -3406,7 +3406,7 @@ impl ObscuraJsRuntime {
     }
 
     #[cfg(feature = "render")]
-    fn apply_shared_render_results(state: &mut ObscuraState, parent: Option<&crate::ops::SharedState>) -> usize {
+    pub(crate) fn apply_shared_render_results(state: &mut ObscuraState, parent: Option<&crate::ops::SharedState>) -> usize {
         let loads = {
             let mut loads = Vec::new();
             while let Ok(load) = state.render_resource_rx.try_recv() {
@@ -22615,7 +22615,7 @@ mod tests {
             "#,
         )
         .unwrap();
-        rt.run_event_loop_bounded(100).await.unwrap();
+        rt.run_event_loop_bounded(2_000).await.unwrap();
         assert_eq!(
             rt.evaluate("[image.complete, image.naturalWidth, __profileEvents]")
                 .unwrap(),
@@ -22627,7 +22627,7 @@ mod tests {
             r#"image.crossOrigin = "anonymous";"#,
         )
             .unwrap();
-        rt.run_event_loop_bounded(100).await.unwrap();
+        rt.run_event_loop_bounded(2_000).await.unwrap();
         assert_eq!(
             rt.evaluate("[image.complete, image.naturalWidth, __profileEvents]")
                 .unwrap(),
@@ -22637,7 +22637,7 @@ mod tests {
 
         rt.execute_script("restore-no-cors", "image.removeAttribute('crossorigin');")
             .unwrap();
-        rt.run_event_loop_bounded(100).await.unwrap();
+        rt.run_event_loop_bounded(2_000).await.unwrap();
         assert_eq!(
             rt.evaluate("[image.complete, image.naturalWidth, __profileEvents]")
                 .unwrap(),
@@ -22650,7 +22650,7 @@ mod tests {
             &format!(r#"image.crossOrigin = "anonymous"; image.src = "{base}/cors.png";"#),
         )
         .unwrap();
-        rt.run_event_loop_bounded(100).await.unwrap();
+        rt.run_event_loop_bounded(2_000).await.unwrap();
         assert_eq!(
             rt.evaluate("[image.complete, image.naturalWidth, __profileEvents]")
                 .unwrap(),
@@ -22662,7 +22662,7 @@ mod tests {
             r#"image.crossOrigin = "use-credentials";"#,
         )
         .unwrap();
-        rt.run_event_loop_bounded(100).await.unwrap();
+        rt.run_event_loop_bounded(2_000).await.unwrap();
         assert_eq!(
             rt.evaluate("[image.complete, image.naturalWidth, __profileEvents]")
                 .unwrap(),
@@ -22675,7 +22675,7 @@ mod tests {
             r#"image.crossOrigin = "anonymous";"#,
         )
         .unwrap();
-        rt.run_event_loop_bounded(100).await.unwrap();
+        rt.run_event_loop_bounded(2_000).await.unwrap();
         assert_eq!(
             rt.evaluate("[image.complete, image.naturalWidth, __profileEvents]")
                 .unwrap(),

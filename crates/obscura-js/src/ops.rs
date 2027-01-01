@@ -12093,9 +12093,12 @@ async fn op_load_image_metadata(state: Rc<RefCell<OpState>>, nid: u32, frame_id:
     // An async op cannot ask V8 which realm called it; the JS side passes its
     // frame id. Without this, an <img> inside an iframe was looked up in the
     // page's DOM, answered "stale" forever, and never fired load/error.
-    let shared = {
+    let (shared, owner) = {
         let state = state.borrow();
-        frame_state(&state, frame_id)
+        let shared = frame_state(&state, frame_id);
+        let page = frame_state(&state, 0);
+        let owner = (!Rc::ptr_eq(&shared, &page)).then_some(page);
+        (shared, owner)
     };
     let node_id = NodeId::new(nid);
     let (
@@ -12159,6 +12162,52 @@ async fn op_load_image_metadata(state: Rc<RefCell<OpState>>, nid: u32, frame_id:
 
     if !has_page_transport {
         return load_image_metadata_without_page_transport(&mut shared.borrow_mut(), node_id);
+    }
+
+    // The page's image scan may have asked for these bytes first. Use its
+    // answer; a request that takes too long is simply made again.
+    let scan_key = (selected_url.clone(), Some(request_profile), false);
+    let notify = shared.borrow().render_resource_notify.clone();
+    let give_up = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut waited = false;
+    loop {
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        {
+            let mut gs = shared.borrow_mut();
+            let scanning = |gs: &ObscuraState| {
+                gs.document_generation == document_generation
+                    && gs.render_resource_in_flight.contains(&scan_key)
+            };
+            if scanning(&gs) {
+                waited = true;
+                crate::runtime::ObscuraJsRuntime::apply_shared_render_results(&mut gs, owner.as_ref());
+            }
+            if !scanning(&gs) {
+                break;
+            }
+        }
+        if tokio::time::timeout_at(give_up, notified).await.is_err() {
+            break;
+        }
+    }
+    if waited {
+        let gs = shared.borrow();
+        if gs.document_generation != document_generation
+            || profiled_cached_image_metadata(&gs, node_id).is_some_and(|(url, _, known, _)| {
+                known && url == selected_url
+            })
+        {
+            drop(gs);
+            return finish_async_image_metadata(
+                &shared,
+                node_id,
+                document_generation,
+                &selected_url,
+                request_profile,
+            );
+        }
     }
 
     // Different CORS/credential profiles do not share an in-flight response.
