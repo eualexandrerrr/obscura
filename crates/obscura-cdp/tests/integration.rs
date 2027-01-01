@@ -54,6 +54,7 @@ integration_tests!(
     html_serialization_escaping,
     iframe_event_dispatch,
     input_activation_author_accessors,
+    inserted_images_load,
     input_key_event_escaping,
     input_mouse_event_parity,
     input_mouse_label_activation,

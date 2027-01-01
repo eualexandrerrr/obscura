@@ -7033,7 +7033,7 @@ fn paint_inline_fragment_decorations(
                 viewport,
                 fragment_style.background_gradient.as_ref(),
                 fragment_style.background_conic_gradient.as_ref(),
-                fragment_style,
+                &fragment_style,
                 ancestor_clip_mask,
                 pixmap,
                 image_cache,
