@@ -1351,9 +1351,12 @@ pub struct LayoutStyle {
     pub(crate) gradient_mask: Option<std::sync::Arc<style::GradientMask>>,
     /// Explicit `mask-size` / `-webkit-mask-size` in CSS px.
     pub mask_size: Option<(f32, f32)>,
-    /// Explicit `(repeat-x, repeat-y)` choice. `None` retains the CSS default
-    /// (`repeat` on both axes) when an explicit tile size exists, while
-    /// preserving the legacy fill-box fallback for unsized icon masks.
+    /// Authored `mask-size`, for `auto`, percentages and CSS math.
+    pub(crate) mask_size_expression: Option<String>,
+    pub(crate) mask_size_fit: Option<ObjectFit>,
+    pub(crate) mask_position: BackgroundPosition,
+    /// Explicit `(repeat-x, repeat-y)` choice. `None` is the CSS default,
+    /// `repeat` on both axes.
     pub mask_repeat: Option<(bool, bool)>,
     /// Foreground (text) color for the paint step.
     pub color: Option<[u8; 4]>,
@@ -1577,6 +1580,8 @@ pub struct LayoutStyle {
     pub(crate) control_scrollbar_width: Option<u8>,
     /// Only closed selects have a dropdown. CSS appearance controls its decoration.
     pub(crate) native_dropdown: Option<bool>,
+    /// `appearance:none`: the page draws the checkbox or radio itself.
+    pub(crate) appearance_none: bool,
 
     /// `float: left|right`. True CSS float needs per-line reflow around the
     /// float's shape, which taffy's block/flex/grid modes do not do; see

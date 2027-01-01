@@ -296,6 +296,15 @@ const HEAP_LIMIT_RECOVERY_HEADROOM_BYTES: usize = 64 * 1024 * 1024;
 #[cfg(feature = "render")]
 const MAX_PENDING_RENDER_RESOURCES: usize = 128;
 
+/// How long after it starts a load may still hold a capture back.
+#[cfg(feature = "render")]
+const CAPTURE_RESOURCE_GRACE: std::time::Duration = std::time::Duration::from_millis(1_500);
+
+/// Minimum gap between two scans for inserted images while the page is busy.
+/// The scan that runs when the page goes idle ignores it.
+#[cfg(feature = "render")]
+const IMAGE_SCAN_GAP: std::time::Duration = std::time::Duration::from_millis(100);
+
 #[cfg(feature = "render")]
 fn page_render_resource_url_allowed(document_url: &str, resource_url: &str) -> bool {
     url::Url::parse(resource_url)
@@ -2995,6 +3004,7 @@ impl ObscuraJsRuntime {
     /// turn rediscover and restart them. Future new URLs can still load.
     #[cfg(feature = "render")]
     pub fn stop_render_resource_loading(&mut self) {
+        self.load_inserted_images(true);
         self.service_render_resources();
         let (pending, backlog, queued, images) = {
             let mut state = self.state.borrow_mut();
@@ -3005,6 +3015,10 @@ impl ObscuraJsRuntime {
         };
         self.abandon_render_resources();
         let mut state = self.state.borrow_mut();
+        state.image_scan = state
+            .dom
+            .as_ref()
+            .map(|dom| (state.document_generation, dom.mutation_generation()));
         for (url, profile, _) in pending.into_iter().chain(backlog).chain(queued) {
             state.render_resources.stop_resource(&url, profile);
         }
@@ -3156,6 +3170,8 @@ impl ObscuraJsRuntime {
         let tx = state.render_resource_tx.clone();
         let notify = state.render_resource_notify.clone();
         let started = requests.len();
+        state.render_resource_wait_until =
+            Some(std::time::Instant::now() + CAPTURE_RESOURCE_GRACE);
         let requests: Vec<_> = requests.into_iter().map(|(url, profile, is_font)| {
             let image_generation = profile.and_then(|profile| state.render_resources.begin_html_image_request(&url, profile));
             (url, profile, is_font, image_generation)
@@ -3272,6 +3288,7 @@ impl ObscuraJsRuntime {
     /// the number of loads that stored usable bytes.
     #[cfg(feature = "render")]
     pub fn service_render_resources(&mut self) -> usize {
+        self.load_inserted_images(false);
         {
             let state = self.state.borrow();
             if state.render_resource_rx.is_empty()
@@ -3286,6 +3303,77 @@ impl ObscuraJsRuntime {
         requests.extend(self.take_render_resource_requests());
         self.start_render_resource_loads(requests);
         loaded
+    }
+
+    /// Start loads for the images and video posters that joined the document
+    /// since the last scan. A browser requests an image when it is inserted,
+    /// whether or not anything has asked for layout or paint yet. Costs one
+    /// comparison while the DOM is unchanged; `force` skips the gap that keeps
+    /// a busy page from scanning on every turn.
+    #[cfg(feature = "render")]
+    pub fn load_inserted_images(&self, force: bool) -> usize {
+        let stamp = {
+            let mut state = self.state.borrow_mut();
+            let Some(mutations) = state.dom.as_ref().map(|dom| dom.mutation_generation()) else {
+                return 0;
+            };
+            let stamp = (state.document_generation, mutations);
+            if state.image_scan == Some(stamp)
+                || (!force && state.image_scan_at.is_some_and(|at| at.elapsed() < IMAGE_SCAN_GAP))
+                || state.render_resource_in_flight.len() >= MAX_PENDING_RENDER_RESOURCES
+                || !crate::ops::has_page_transport(&state)
+            {
+                return 0;
+            }
+            state.image_scan_at = Some(std::time::Instant::now());
+            stamp
+        };
+        let found = self.pending_render_image_urls();
+        let mut candidates = Vec::new();
+        {
+            let mut state = self.state.borrow_mut();
+            for (url, profile) in found {
+                let Ok(mut parsed) = url::Url::parse(&url) else { continue };
+                parsed.set_fragment(None);
+                let url = parsed.to_string();
+                let blocked = state
+                    .blocked_urls
+                    .iter()
+                    .any(|pattern| crate::ops::glob_match(pattern, &url));
+                if blocked || !page_render_resource_url_allowed(&state.url, &url) {
+                    state.render_resources.seed_image_missing(url, profile);
+                } else {
+                    candidates.push((url, Some(profile), false));
+                }
+            }
+            // A full queue leaves the rest for the next scan.
+            let room = MAX_PENDING_RENDER_RESOURCES
+                .saturating_sub(state.render_resource_in_flight.len());
+            state.image_scan = (candidates.len() <= room).then_some(stamp);
+        }
+        let requests = self.mark_render_resources_in_flight(candidates);
+        self.start_render_resource_loads(requests)
+    }
+
+    /// Changes every time loads start; see `capture_resource_wait`.
+    #[cfg(feature = "render")]
+    pub fn render_resource_wait_until(&self) -> Option<std::time::Instant> {
+        self.state.borrow().render_resource_wait_until
+    }
+
+    /// How long a capture should still wait for the loads in progress: until
+    /// they finish, but never past a short grace after the latest one started,
+    /// so a response that never ends cannot hold back every screenshot.
+    #[cfg(feature = "render")]
+    pub fn capture_resource_wait(&self) -> Option<std::time::Duration> {
+        let state = self.state.borrow();
+        if state.render_resource_in_flight.is_empty() {
+            return None;
+        }
+        state
+            .render_resource_wait_until?
+            .checked_duration_since(std::time::Instant::now())
+            .filter(|left| !left.is_zero())
     }
 
     /// Whether page-transport loads are still running for this document.

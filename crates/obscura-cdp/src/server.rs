@@ -2883,7 +2883,7 @@ fn capture_needs_interception_pump(request: &CdpRequest, ctx: &CdpContext) -> bo
         if !ctx.fetch_intercept.enabled { return false; }
         matches!(request.method.as_str(), "Page.captureScreenshot" | "Page.startScreencast" | "Page.printToPDF")
             && ctx.get_session_page(&request.session_id).is_some_and(|page| page.intercept_enabled)
-            && crate::domains::page::capture_resource_deadline_ms().is_some()
+            && crate::domains::page::capture_resource_deadline_ms() != Some(0)
     }
     #[cfg(not(feature = "render"))]
     { let _ = (request, ctx); false }

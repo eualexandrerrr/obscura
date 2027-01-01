@@ -547,25 +547,31 @@ fn encode_long_full_page_png(
     Ok(encoded)
 }
 
-/// Keep capture itself an observation of the retained page state. Chromium's
-/// capture methods do not start a hidden resource-loading phase, and doing so
-/// here added up to three seconds to every screenshot/PDF/screencast start.
-/// The browser navigation and settle paths seed render resources proactively.
-/// Retain the old environment variable only as an explicit diagnostic escape
-/// hatch for callers investigating a slow or missing asset.
+/// Keep capture itself an observation of the retained page state. Images load
+/// as they are inserted, so there is normally nothing left to fetch here; a
+/// capture only gives loads that started moments ago a short chance to land,
+/// which is the time a browser would have had before its next frame. The
+/// environment variable replaces that with a full resource scan and deadline
+/// (0 turns waiting off).
 #[cfg(feature = "render")]
 pub(crate) async fn prepare_capture_resources_if_requested(
     page: &mut obscura_browser::Page,
 ) {
-    if let Some(deadline_ms) = capture_resource_deadline_ms() {
-        let _ = page.prepare_screenshot_resources(deadline_ms).await;
+    match capture_resource_deadline_ms() {
+        Some(0) => {}
+        Some(deadline_ms) => {
+            let _ = page.prepare_screenshot_resources(deadline_ms).await;
+        }
+        None => {
+            let _ = page.wait_for_capture_resources().await;
+        }
     }
 }
 
 #[cfg(feature = "render")]
 pub(crate) fn capture_resource_deadline_ms() -> Option<u64> {
     std::env::var("OBSCURA_RENDER_RESOURCE_DEADLINE_MS").ok()
-        .and_then(|value| value.parse::<u64>().ok()).filter(|value| *value != 0)
+        .and_then(|value| value.parse::<u64>().ok())
 }
 
 #[cfg(feature = "render")]
@@ -2090,6 +2096,11 @@ pub async fn handle(
                 // skip an intermediate PNG encode and decode round-trip.
                 let use_native_png =
                     options.format == ScreenshotFormat::Png && !options.optimize_for_speed;
+                // CSS backgrounds and masks are only asked for while painting.
+                // When this paint is the first to need some, give them the
+                // same short chance and paint once more.
+                let mut repaint = capture_resource_deadline_ms().is_none();
+                let encoded = loop {
                 let encoded = match region {
                     Some(region) => {
                         let capture = if use_native_png {
@@ -2146,6 +2157,10 @@ pub async fn handle(
                             encode_screenshot(&raster, options)?
                         }
                     }
+                };
+                if !std::mem::take(&mut repaint) || !page.load_resources_missed_by_capture().await {
+                    break encoded;
+                }
                 };
 
                 use base64::Engine as _;

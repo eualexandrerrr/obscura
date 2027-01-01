@@ -1445,19 +1445,14 @@ fn apply_value(style: &mut LayoutStyle, name: &str, value: &str) {
         // ordinary source and participates in intrinsic sizing. String-valued
         // generated content is handled separately for pseudo-elements.
         "content" => style.content_image = parse_url(value),
-        "mask-image" | "-webkit-mask-image" => {
-            style.mask_image = parse_url(value);
-            style.gradient_mask = if style.mask_image.is_none() {
-                let (layers, geometries) =
-                    parse_background_gradient_layers(value, style.color_scheme_dark);
-                (!layers.is_empty()).then(|| {
-                    std::sync::Arc::new(GradientMask { layers, geometries })
-                })
-            } else {
-                None
-            };
+        "mask" | "-webkit-mask" => apply_mask_shorthand(style, value),
+        "mask-image" | "-webkit-mask-image" => set_mask_image(style, value),
+        "mask-size" | "-webkit-mask-size" => set_mask_size(style, value),
+        "mask-position" | "-webkit-mask-position" => {
+            if let Some(position) = position::first_in(style, value) {
+                style.mask_position = position;
+            }
         }
-        "mask-size" | "-webkit-mask-size" => style.mask_size = parse_background_size(value),
         "mask-repeat" | "-webkit-mask-repeat" => {
             style.mask_repeat = parse_image_repeat(value);
         }
@@ -1778,8 +1773,13 @@ fn apply_value(style: &mut LayoutStyle, name: &str, value: &str) {
             style.overflow_axes_set = true;
             recompute_overflow(style);
         }
-        "appearance" | "-webkit-appearance" if style.native_dropdown.is_some() => {
-            match value.to_ascii_lowercase().as_str() {
+        "appearance" | "-webkit-appearance" => {
+            let value = value.to_ascii_lowercase();
+            style.appearance_none = value == "none";
+            if style.native_dropdown.is_none() {
+                return;
+            }
+            match value.as_str() {
                 "none" => style.native_dropdown = Some(false),
                 "auto" | "menulist" | "menulist-button" | "initial" | "unset" | "revert" => {
                     style.native_dropdown = Some(true);
@@ -2487,6 +2487,10 @@ pub fn supports_declaration(name: &str, value: &str) -> bool {
             | "background-origin"
             | "background-clip"
             | "-webkit-background-clip"
+            | "mask"
+            | "-webkit-mask"
+            | "mask-position"
+            | "-webkit-mask-position"
             | "mask-image"
             | "-webkit-mask-image"
             | "mask-size"
@@ -3485,7 +3489,7 @@ fn supports_conservative_known_value(name: &str, value: &str) -> bool {
         }
         "transform" => supports_transform_value(value),
         "background-color" | "color" | "-webkit-text-fill-color" => parse_color(value).is_some(),
-        "background-image" | "mask-image" | "-webkit-mask-image" => {
+        "background-image" | "mask-image" | "-webkit-mask-image" | "mask" | "-webkit-mask" => {
             if name == "background-image" {
                 match gradient::Gradient::parse(value) {
                     Ok(_) => return true,
@@ -3504,7 +3508,9 @@ fn supports_conservative_known_value(name: &str, value: &str) -> bool {
             matches!(lower.as_str(), "auto" | "cover" | "contain")
                 || parse_background_size(value).is_some()
         }
-        "background-position" => position::first(value).is_some(),
+        "background-position" | "mask-position" | "-webkit-mask-position" => {
+            position::first(value).is_some()
+        }
         "background-origin" => parse_background_origin(value).is_some(),
         "background-clip" | "-webkit-background-clip" => parse_background_clip(value).is_some(),
         "font-size" => is_font_size_token(value),
@@ -8940,6 +8946,98 @@ fn parse_aspect_ratio(value: &str) -> Option<f32> {
     (r.is_finite() && r > 0.0).then_some(r)
 }
 
+fn set_mask_image(style: &mut LayoutStyle, value: &str) {
+    style.mask_image = parse_url(value);
+    style.gradient_mask = if style.mask_image.is_none() {
+        let (layers, geometries) = parse_background_gradient_layers(value, style.color_scheme_dark);
+        (!layers.is_empty()).then(|| std::sync::Arc::new(GradientMask { layers, geometries }))
+    } else {
+        None
+    };
+}
+
+fn set_mask_size(style: &mut LayoutStyle, value: &str) {
+    let value = split_top_level(value, ',')[0].trim();
+    style.mask_size = parse_background_size(value);
+    style.mask_size_expression = (!value.is_empty()).then(|| value.to_string());
+    style.mask_size_fit = parse_background_size_fit(value);
+}
+
+/// `mask: <image> <position> / <size> <repeat> <box> <composite> <mode>`, in
+/// any order. Sizing and placement come from the first layer, like the rest of
+/// the mask model; whatever the shorthand omits goes back to its initial value.
+fn apply_mask_shorthand(style: &mut LayoutStyle, value: &str) {
+    set_mask_image(style, value);
+    style.mask_size = None;
+    style.mask_size_expression = None;
+    style.mask_size_fit = None;
+    style.mask_repeat = None;
+    style.mask_position = crate::BackgroundPosition::default();
+    let layer = split_top_level(value, ',')[0];
+    let mut sides = split_top_level(layer, '/').into_iter().map(|side| {
+        let mut geometry = Vec::new();
+        let mut repeat = Vec::new();
+        for token in split_ws_paren(side) {
+            let lower = token.to_ascii_lowercase();
+            match lower.as_str() {
+                "repeat" | "repeat-x" | "repeat-y" | "no-repeat" | "space" | "round" => {
+                    repeat.push(token);
+                }
+                "none" | "border-box" | "padding-box" | "content-box" | "fill-box"
+                | "stroke-box" | "view-box" | "no-clip" | "add" | "subtract" | "intersect"
+                | "exclude" | "alpha" | "luminance" | "match-source" => {}
+                _ if lower.starts_with("url(") || lower.contains("gradient(")
+                    || lower.contains("image-set(") => {}
+                _ => geometry.push(token),
+            }
+        }
+        (geometry.join(" "), repeat.join(" "))
+    });
+    let (position, mut repeat) = sides.next().unwrap_or_default();
+    if let Some((size, after)) = sides.next() {
+        set_mask_size(style, &size);
+        repeat = format!("{repeat} {after}");
+    }
+    if !position.is_empty() {
+        if let Some(position) = position::first_in(style, &position) {
+            style.mask_position = position;
+        }
+    }
+    style.mask_repeat = parse_image_repeat(&repeat);
+}
+
+/// Undo CSS escapes: `\"` is a quote, `\22 ` is the code point, and an escaped
+/// line break disappears.
+fn unescape_css(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut chars = value.chars().peekable();
+    while let Some(character) = chars.next() {
+        if character != '\\' {
+            out.push(character);
+            continue;
+        }
+        let mut code = 0u32;
+        let mut digits = 0;
+        while let Some(digit) = chars.peek().and_then(|next| next.to_digit(16)) {
+            if digits == 6 {
+                break;
+            }
+            code = code * 16 + digit;
+            digits += 1;
+            chars.next();
+        }
+        if digits > 0 {
+            chars.next_if(|next| next.is_ascii_whitespace());
+            out.push(char::from_u32(code).filter(|c| *c != '\0').unwrap_or('\u{fffd}'));
+        } else if let Some(next) = chars.next() {
+            if next != '\n' {
+                out.push(next);
+            }
+        }
+    }
+    out
+}
+
 /// Extract the first `url(...)` reference from a `background`/`background-image`
 /// value, unquoted. Ignores any other layers in the same shorthand (gradients,
 /// `no-repeat`, etc.): we paint the referenced image, not the gradient.
@@ -8978,9 +9076,14 @@ fn parse_url(value: &str) -> Option<String> {
         }
     }
     let inner = value[start..end?].trim();
-    let unquoted = inner.trim_matches(|c| c == '"' || c == '\'');
+    let unquoted = ['"', '\'']
+        .into_iter()
+        .find_map(|quote| inner.strip_prefix(quote)?.strip_suffix(quote))
+        .unwrap_or(inner);
     if unquoted.is_empty() {
         None
+    } else if unquoted.contains('\\') {
+        Some(unescape_css(unquoted))
     } else {
         Some(unquoted.to_string())
     }
@@ -11590,6 +11693,44 @@ mod tests {
         let mask = style.mask_image.expect("data SVG mask should parse");
         assert!(mask.ends_with("</svg>"));
         assert!(mask.contains("rotate(-60)"));
+    }
+
+    #[test]
+    fn css_urls_drop_one_pair_of_quotes_and_undo_escapes() {
+        for (value, expected) in [
+            (r#"url("data:image/svg+xml,<svg viewBox=\"0 0 2 2\"/>")"#,
+                r#"data:image/svg+xml,<svg viewBox="0 0 2 2"/>"#),
+            (r"url('a\22 b.png')", "a\"b.png"),
+            (r"url(a\(1\).png)", "a(1).png"),
+            (r#"url("'x'")"#, "'x'"),
+        ] {
+            assert_eq!(parse_url(value).as_deref(), Some(expected), "{value}");
+        }
+    }
+
+    #[test]
+    fn mask_shorthand_sets_every_longhand() {
+        let style = compute_style(
+            "div",
+            Some("mask-size:3px;mask:url(a/b.svg) no-repeat 50% 50% / 12px 8px content-box"),
+        );
+        assert_eq!(style.mask_image.as_deref(), Some("a/b.svg"));
+        assert_eq!(style.mask_size, Some((12.0, 8.0)));
+        assert_eq!(style.mask_repeat, Some((false, false)));
+        assert_eq!(style.mask_position, position::first("center").unwrap());
+
+        let style = compute_style(
+            "div",
+            Some("-webkit-mask:url(a.svg) center/contain no-repeat;mask-position:right top"),
+        );
+        assert_eq!(style.mask_size_fit, Some(crate::ObjectFit::Contain));
+        assert_eq!(style.mask_repeat, Some((false, false)));
+        assert_eq!(style.mask_position, position::first("right top").unwrap());
+
+        let style = compute_style("div", Some("mask:url(a.svg) center/contain;mask:none"));
+        assert_eq!(style.mask_image, None);
+        assert_eq!(style.mask_size_fit, None);
+        assert_eq!(style.mask_position, crate::BackgroundPosition::default());
     }
 
     #[test]

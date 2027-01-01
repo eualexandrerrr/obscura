@@ -6027,7 +6027,7 @@ fn paint_laid_dom_scrolled(
                 paint_mask(
                     mask_url,
                     base_url,
-                    &visible_rect,
+                    &rect,
                     radius,
                     fill,
                     style.background_radial_gradient.as_ref(),
@@ -6037,8 +6037,7 @@ fn paint_laid_dom_scrolled(
                     viewport,
                     style.background_gradient.as_ref(),
                     style.background_conic_gradient.as_ref(),
-                    style.mask_size,
-                    style.mask_repeat,
+                    style,
                     element_clip_mask,
                     &mut pixmap,
                     image_cache,
@@ -6506,7 +6505,7 @@ fn paint_laid_dom_scrolled(
         let checkable = input_type.is_some_and(|kind| {
             kind.eq_ignore_ascii_case("checkbox") || kind.eq_ignore_ascii_case("radio")
         });
-        if checkable && rect.width > 0.0 && rect.height > 0.0 {
+        if checkable && !style.appearance_none && rect.width > 0.0 && rect.height > 0.0 {
             let checked = tree
                 .form_control_checked(nid)
                 .unwrap_or_else(|| node.get_attribute("checked").is_some());
@@ -7034,8 +7033,7 @@ fn paint_inline_fragment_decorations(
                 viewport,
                 fragment_style.background_gradient.as_ref(),
                 fragment_style.background_conic_gradient.as_ref(),
-                fragment_style.mask_size,
-                fragment_style.mask_repeat,
+                fragment_style,
                 ancestor_clip_mask,
                 pixmap,
                 image_cache,
@@ -10703,7 +10701,7 @@ fn background_image_rect(
 ) -> Option<crate::Rect> {
     let bytes = fetch_bytes(src, base_url, cache)?;
     let intrinsic = if is_svg(&bytes) {
-        svg_intrinsic(&bytes)
+        svg_background_size(&bytes, box_rect)
     } else {
         image_dimensions(&bytes).map(|(width, height)| (width as f32, height as f32))
     };
@@ -10772,6 +10770,19 @@ fn background_image_rect(
     })
 }
 
+/// The size `auto` gives an SVG layer. One that declares no length of its own
+/// grows to the largest size that fits the box and keeps its ratio.
+fn svg_background_size(bytes: &[u8], box_rect: &crate::Rect) -> Option<(f32, f32)> {
+    let size = svg_intrinsic(bytes)?;
+    let unsized_svg = svg_image_intrinsic_metadata(bytes)
+        .is_some_and(|metadata| metadata.width.is_none() && metadata.height.is_none());
+    if !unsized_svg || box_rect.width <= 0.0 || box_rect.height <= 0.0 {
+        return Some(size);
+    }
+    let scale = (box_rect.width / size.0).min(box_rect.height / size.1);
+    Some((size.0 * scale, size.1 * scale))
+}
+
 fn split_background_size_components(value: &str) -> Vec<&str> {
     let mut components = Vec::new();
     let mut depth = 0i32;
@@ -10830,9 +10841,112 @@ fn paint_in_flow_generated_box(
         height: generated.rect.height,
     };
     let overflow_clip = scroll_state.descendant_overflow_clip_for(laid, generated.host);
+    let clip_extent = scroll_state.surface_extent.unwrap_or(viewport);
+    // Generated text is painted with the host's lines, so only a box without
+    // text can move as a whole here.
+    if has_authored_transform(style) && style.before_content.as_deref().unwrap_or("").is_empty() {
+        paint_transformed_pseudo(
+            pixmap, style, &rect, overflow_clip.as_ref(), clip_extent, root_font_size, viewport,
+            raster_scale,
+            |pixmap, style, rect, clip| paint_generated_box(
+                pixmap, style, *rect, clip, clip_extent, viewport, root_font_size, base_url,
+                image_cache, raster_scale,
+            ),
+        );
+        return;
+    }
+    paint_generated_box(
+        pixmap, style, rect, overflow_clip.as_ref(), clip_extent, viewport, root_font_size,
+        base_url, image_cache, raster_scale,
+    );
+}
+
+/// Paint a pseudo-element through its own `transform`. A translation only
+/// moves the box, which keeps its edges and text sharp; anything else paints
+/// the untransformed box on a layer and draws that layer through the matrix.
+/// The overflow clip belongs to an ancestor, so it is never transformed.
+#[allow(clippy::too_many_arguments)]
+fn paint_transformed_pseudo(
+    pixmap: &mut Pixmap,
+    style: &crate::LayoutStyle,
+    rect: &crate::Rect,
+    overflow_clip: Option<&crate::dom::OverflowClip>,
+    clip_extent: (f32, f32),
+    root_font_size: f32,
+    viewport: (f32, f32),
+    raster_scale: f32,
+    paint: impl FnOnce(
+        &mut Pixmap,
+        &crate::LayoutStyle,
+        &crate::Rect,
+        Option<&crate::dom::OverflowClip>,
+    ),
+) {
+    let matrix = crate::dom::resolved_transform_matrix(style, rect, root_font_size, viewport);
+    let mut plain = style.clone();
+    plain.transform_ops.clear();
+    plain.individual_translate = None;
+    plain.individual_rotate = None;
+    plain.individual_scale = None;
+    if matrix.is_translation() {
+        let moved = crate::Rect { x: rect.x + matrix.e, y: rect.y + matrix.f, ..*rect };
+        paint(pixmap, &plain, &moved, overflow_clip);
+        return;
+    }
+    let ink = non_text_ink_bounds(rect, style);
+    if !rect_intersects_paint_surface(&matrix.map_rect(ink), pixmap, raster_scale) {
+        return;
+    }
+    let scale = if raster_scale.is_finite() && raster_scale > 0.0 { raster_scale } else { 1.0 };
+    // One clear pixel around the box lets the filter fade its edges.
+    let (left, top) = (ink.x.floor() - 1.0, ink.y.floor() - 1.0);
+    let width = ((ink.x + ink.width - left + 1.0) * scale).ceil();
+    let height = ((ink.y + ink.height - top + 1.0) * scale).ceil();
+    if !(width > 0.0 && height > 0.0)
+        || width > MAX_CAPTURE_DIMENSION as f32
+        || height > MAX_CAPTURE_DIMENSION as f32
+        || f64::from(width) * f64::from(height) > MAX_CAPTURE_PIXELS as f64
+    {
+        return;
+    }
+    let Some(mut layer) = Pixmap::new(width as u32, height as u32) else { return };
+    let local = crate::Rect { x: rect.x - left, y: rect.y - top, ..*rect };
+    paint(&mut layer, &plain, &local, None);
     let clip = overflow_clip
-        .as_ref()
-        .map(|clip| clip.viewport_rect(scroll_state.surface_extent.unwrap_or(viewport)));
+        .and_then(|clip| overflow_clip_mask(pixmap.width(), pixmap.height(), clip, clip_extent));
+    let to_surface = crate::Affine2::scale(scale, scale)
+        .then(matrix)
+        .then(crate::Affine2::translate(left, top))
+        .then(crate::Affine2::scale(1.0 / scale, 1.0 / scale));
+    pixmap.draw_pixmap(
+        0,
+        0,
+        layer.as_ref(),
+        &tiny_skia::PixmapPaint {
+            quality: FilterQuality::Bilinear,
+            ..Default::default()
+        },
+        Transform::from_row(
+            to_surface.a, to_surface.b, to_surface.c, to_surface.d, to_surface.e, to_surface.f,
+        ),
+        clip.as_ref(),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_generated_box(
+    pixmap: &mut Pixmap,
+    style: &crate::LayoutStyle,
+    rect: crate::Rect,
+    overflow_clip: Option<&crate::dom::OverflowClip>,
+    clip_extent: (f32, f32),
+    viewport: (f32, f32),
+    root_font_size: f32,
+    base_url: Option<&str>,
+    image_cache: &mut RenderResourceCache,
+    raster_scale: f32,
+) {
+    let clip = overflow_clip.map(|clip| clip.viewport_rect(clip_extent));
     let visible = match clip {
         Some(clip) => rect.intersect(&clip),
         None => Some(rect),
@@ -10849,14 +10963,8 @@ fn paint_in_flow_generated_box(
     if !visible_ink.is_some_and(|ink| rect_intersects_paint_surface(&ink, pixmap, raster_scale)) {
         return;
     }
-    let ancestor_clip_mask = overflow_clip.as_ref().and_then(|clip| {
-        overflow_clip_mask(
-            pixmap.width(),
-            pixmap.height(),
-            clip,
-            scroll_state.surface_extent.unwrap_or(viewport),
-        )
-    });
+    let ancestor_clip_mask = overflow_clip
+        .and_then(|clip| overflow_clip_mask(pixmap.width(), pixmap.height(), clip, clip_extent));
 
     let radius = style.border_model.radii.resolve(rect.width, rect.height);
     let clip_path_mask = clip_path_mask_for_style(
@@ -10956,7 +11064,7 @@ fn paint_in_flow_generated_box(
         paint_mask(
             mask_url,
             base_url,
-            &visible,
+            &rect,
             radius,
             fill,
             style.background_radial_gradient.as_ref(),
@@ -10966,8 +11074,7 @@ fn paint_in_flow_generated_box(
             viewport,
             style.background_gradient.as_ref(),
             style.background_conic_gradient.as_ref(),
-            style.mask_size,
-            style.mask_repeat,
+            style,
             element_clip_mask.as_ref(),
             pixmap,
             image_cache,
@@ -11090,6 +11197,40 @@ fn paint_positioned_pseudo(
         width,
         height,
     };
+    let generated_text = generated_item.zip(generated_intrinsic);
+    if has_authored_transform(style) {
+        paint_transformed_pseudo(
+            pixmap, style, &rect, ancestor_overflow_clip, clip_extent, root_font_size, viewport,
+            raster_scale,
+            |pixmap, style, rect, clip| paint_positioned_pseudo_box(
+                text_engine, pixmap, style, *rect, generated_text, viewport, root_font_size,
+                clip_extent, clip, base_url, image_cache, raster_scale,
+            ),
+        );
+        return;
+    }
+    paint_positioned_pseudo_box(
+        text_engine, pixmap, style, rect, generated_text, viewport, root_font_size, clip_extent,
+        ancestor_overflow_clip, base_url, image_cache, raster_scale,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_positioned_pseudo_box(
+    text_engine: &mut crate::inline::TextEngine,
+    pixmap: &mut Pixmap,
+    style: &crate::LayoutStyle,
+    rect: crate::Rect,
+    generated_text: Option<(usize, (f32, f32))>,
+    viewport: (f32, f32),
+    root_font_size: f32,
+    clip_extent: (f32, f32),
+    ancestor_overflow_clip: Option<&crate::dom::OverflowClip>,
+    base_url: Option<&str>,
+    image_cache: &mut RenderResourceCache,
+    raster_scale: f32,
+) {
+    let em = style.font_size.unwrap_or(16.0);
     let ancestor_clip = ancestor_overflow_clip.map(|clip| clip.viewport_rect(clip_extent));
     let visible = match ancestor_clip {
         Some(clip) => rect.intersect(&clip),
@@ -11198,7 +11339,7 @@ fn paint_positioned_pseudo(
         paint_mask(
             mask_url,
             base_url,
-            &visible,
+            &rect,
             radius,
             fill,
             style.background_radial_gradient.as_ref(),
@@ -11208,8 +11349,7 @@ fn paint_positioned_pseudo(
             viewport,
             style.background_gradient.as_ref(),
             style.background_conic_gradient.as_ref(),
-            style.mask_size,
-            style.mask_repeat,
+            style,
             element_clip_mask.as_ref(),
             pixmap,
             image_cache,
@@ -11259,8 +11399,7 @@ fn paint_positioned_pseudo(
         element_clip_mask.as_ref(),
         raster_scale,
     );
-    if let Some(item) = generated_item {
-        let (text_width, text_height) = generated_intrinsic.unwrap_or_default();
+    if let Some((item, (text_width, text_height))) = generated_text {
         // `text-align` positions inline content within the pseudo's content
         // box. It is independent of flex/grid `justify-content`: Tailwind's
         // absolutely positioned line-number gutters are inline-block pseudos,
@@ -13639,8 +13778,7 @@ fn paint_mask(
     viewport: (f32, f32),
     linear_gradient: Option<&(f32, Vec<([u8; 4], Option<f32>)>)>,
     conic_gradient: Option<&(f32, (f32, f32), Vec<([u8; 4], Option<f32>)>)>,
-    mask_size: Option<(f32, f32)>,
-    mask_repeat: Option<(bool, bool)>,
+    style: &crate::LayoutStyle,
     extra_clip: Option<&tiny_skia::Mask>,
     pixmap: &mut Pixmap,
     cache: &mut RenderResourceCache,
@@ -13656,10 +13794,30 @@ fn paint_mask(
     let Some(bytes) = fetch_bytes(src, base_url, cache) else {
         return false;
     };
-    let (box_width, box_height) = (rect.width.ceil() as u32, rect.height.ceil() as u32);
-    let (tile_width, tile_height) = mask_size
-        .map(|(width, height)| (width.max(1.0).ceil() as u32, height.max(1.0).ceil() as u32))
-        .unwrap_or((box_width, box_height));
+    let Some(tile) = background_image_rect(
+        src,
+        base_url,
+        rect,
+        style.mask_size,
+        style.mask_size_expression.as_deref(),
+        style.mask_size_fit,
+        style.mask_position,
+        em,
+        root_font_size,
+        viewport,
+        cache,
+    ) else {
+        return false;
+    };
+    // Box and tile snap to whole pixels, like a background image, so that a
+    // stencil stays crisp at fractional positions.
+    let origin_x = rect.x.round() as i64;
+    let origin_y = rect.y.round() as i64;
+    let box_width = ((rect.x + rect.width).round() as i64 - origin_x).max(1);
+    let box_height = ((rect.y + rect.height).round() as i64 - origin_y).max(1);
+    let (tile_x0, tile_y0) = (tile.x.round() as i64, tile.y.round() as i64);
+    let tile_width = tile.width.round().max(1.0) as u32;
+    let tile_height = tile.height.round().max(1.0) as u32;
     // CSS sizes the tile; rasterize it within the budget and sample it scaled.
     let (mask_width, mask_height) = bounded_raster_size(tile_width, tile_height);
     let mask = if is_svg(&bytes) {
@@ -13668,24 +13826,17 @@ fn paint_mask(
         raster_to_pixmap(&bytes, mask_width, mask_height)
     };
     let Some(mask) = mask else { return false };
-
-    let repeat = if mask_size.is_some() {
-        mask_repeat.unwrap_or((true, true))
-    } else {
-        mask_repeat.unwrap_or((false, false))
-    };
+    let repeat = style.mask_repeat.unwrap_or((true, true));
     let normalized_linear = linear_gradient.map(|(_, stops)| normalized_stops(stops));
     let normalized_conic = conic_gradient.map(|(_, _, stops)| normalized_stops(stops));
     let normalized_radial = radial_gradient.map(|(_, stops)| normalized_stops(stops));
     // The recolored box is drawn untransformed, so only its part inside the
     // paint surface can show. Recolor just that window instead of the whole
     // CSS-sized box.
-    let origin_x = rect.x.floor() as i64;
-    let origin_y = rect.y.floor() as i64;
-    let x0 = (-origin_x).clamp(0, box_width as i64) as u32;
-    let x1 = (pixmap.width() as i64 - origin_x).clamp(0, box_width as i64) as u32;
-    let y0 = (-origin_y).clamp(0, box_height as i64) as u32;
-    let y1 = (pixmap.height() as i64 - origin_y).clamp(0, box_height as i64) as u32;
+    let x0 = (-origin_x).clamp(0, box_width) as u32;
+    let x1 = (pixmap.width() as i64 - origin_x).clamp(0, box_width) as u32;
+    let y0 = (-origin_y).clamp(0, box_height) as u32;
+    let y1 = (pixmap.height() as i64 - origin_y).clamp(0, box_height) as u32;
     if x0 >= x1 || y0 >= y1 {
         return false;
     }
@@ -13693,25 +13844,25 @@ fn paint_mask(
     let Some(mut recolored) = Pixmap::new(window_width, y1 - y0) else {
         return false;
     };
-    let scale_to_mask = |tile: u32, tile_len: u32, mask_len: u32| {
-        if mask_len == tile_len {
-            tile
-        } else {
-            (tile as u64 * mask_len as u64 / tile_len as u64) as u32
-        }
+    // Which row or column of the stencil covers one pixel of the surface.
+    let sample = |pixel: i64, start: i64, tile_len: u32, mask_len: u32, repeat: bool| {
+        let offset = pixel - start;
+        let length = i64::from(tile_len);
+        let offset = if repeat { offset.rem_euclid(length) } else { offset };
+        (0..length)
+            .contains(&offset)
+            .then(|| (offset as u64 * u64::from(mask_len) / u64::from(tile_len)) as u32)
     };
     for y in y0..y1 {
-        if !repeat.1 && y >= tile_height {
+        let row = origin_y + i64::from(y);
+        let Some(mask_y) = sample(row, tile_y0, tile_height, mask_height, repeat.1) else {
             continue;
-        }
-        let tile_y = if repeat.1 { y % tile_height } else { y };
-        let mask_y = scale_to_mask(tile_y, tile_height, mask_height);
+        };
         for x in x0..x1 {
-            if !repeat.0 && x >= tile_width {
+            let column = origin_x + i64::from(x);
+            let Some(mask_x) = sample(column, tile_x0, tile_width, mask_width, repeat.0) else {
                 continue;
-            }
-            let tile_x = if repeat.0 { x % tile_width } else { x };
-            let mask_x = scale_to_mask(tile_x, tile_width, mask_width);
+            };
             let coverage = mask.pixels()
                 [mask_y as usize * mask_width as usize + mask_x as usize]
                 .alpha() as u32;
@@ -14006,6 +14157,81 @@ mod tests {
         let pixmap = paint_dom(&tree, (64.0, 64.0), None).expect("paint");
         let px = pixmap.pixel(10, 10).unwrap();
         assert_eq!((px.red(), px.green(), px.blue(), px.alpha()), (0, 0, 0, 255));
+    }
+
+    fn painted(html: &str, size: f32) -> impl Fn(u32, u32) -> [u8; 3] {
+        let pixmap = paint_dom(&parse_html(html), (size, size), None).expect("paint");
+        move |x, y| {
+            let px = pixmap.pixel(x, y).unwrap();
+            [px.red(), px.green(), px.blue()]
+        }
+    }
+
+    #[test]
+    fn mask_honors_size_position_repeat_and_escaped_quotes() {
+        let svg = r#"url(\"data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10'><rect width='10' height='10'/></svg>\")"#
+            .replace("\\\"", "\"")
+            .replace('\'', "\\\"");
+        let html = format!(
+            r#"<style>body{{margin:0;background:#fff}}div{{position:absolute;left:0;width:30px;height:30px;background:#f00}}</style>
+            <div style='top:0;mask:{svg} center/10px no-repeat'></div>
+            <div style='top:30px;mask-image:{svg};mask-size:calc(4px + 6px);mask-repeat:no-repeat;mask-position:right bottom'></div>
+            <div style='top:60px;width:20px;-webkit-mask:{svg} no-repeat'></div>"#,
+        );
+        let at = painted(&html, 100.0);
+        let (red, white) = ([255, 0, 0], [255, 255, 255]);
+        assert_eq!([at(15, 15), at(5, 15), at(15, 24)], [red, white, white], "centered");
+        assert_eq!([at(25, 55), at(15, 55), at(25, 45)], [red, white, white], "bottom right");
+        // Without a size of its own the picture grows to fit 20 x 30.
+        assert_eq!([at(18, 78), at(18, 82)], [red, white], "fits the box");
+    }
+
+    #[test]
+    fn pseudo_element_transforms_move_and_rotate_the_box() {
+        let at = painted(
+            r#"<style>body{margin:0;background:#fff}div{position:absolute;width:40px;height:40px}
+            #a::after{content:"";position:absolute;left:0;top:50%;width:10px;height:10px;background:#f00;transform:translateY(-50%)}
+            #b{left:40px;font-size:0;line-height:0}
+            #b::before{content:"";display:inline-block;width:40px;height:4px;background:#00f;transform:translateY(18px) rotate(90deg)}
+            </style><div id="a"></div><div id="b"></div>"#,
+            90.0,
+        );
+        let (red, blue, white) = ([255, 0, 0], [0, 0, 255], [255, 255, 255]);
+        assert_eq!([at(5, 16), at(5, 24), at(5, 27)], [red, red, white], "centered by translate");
+        assert_eq!([at(60, 5), at(60, 35)], [blue, blue], "turned upright");
+        assert_eq!([at(45, 20), at(75, 20)], [white, white], "no longer horizontal");
+    }
+
+    #[test]
+    fn empty_inline_block_pseudo_sits_on_the_baseline() {
+        let at = painted(
+            r#"<style>body{margin:0;background:#fff;color:#fff}div{font-size:16px;line-height:20px;height:20px}
+            div::before{content:"";display:inline-block;width:10px;height:4px;background:#f00}</style><div>x</div>"#,
+            40.0,
+        );
+        let rows: Vec<u32> = (0..40).filter(|&y| at(5, y) == [255, 0, 0]).collect();
+        assert_eq!(rows.len(), 4, "{rows:?}");
+        assert!((13..=17).contains(rows.last().unwrap()), "ends on the baseline: {rows:?}");
+    }
+
+    #[test]
+    fn anchor_without_href_and_custom_checkbox_have_no_native_look() {
+        let html = |attribute: &str| format!(
+            r#"<style>body{{margin:0;background:#fff;color:#000;font-size:30px}}</style><a {attribute}>MMM</a>"#);
+        let blue = |html: &str| {
+            let at = painted(html, 60.0);
+            (0..60).flat_map(|y| (0..60).map(move |x| (x, y)))
+                .filter(|&(x, y)| { let [r, _, b] = at(x, y); b > 200 && r < 100 })
+                .count()
+        };
+        assert!(blue(&html("href=x")) > 0, "a link keeps its color");
+        assert_eq!(blue(&html("name=x")), 0, "a bare anchor is ordinary text");
+
+        let at = painted(
+            r#"<style>body{margin:0;background:#fff}input{appearance:none;margin:0;width:20px;height:20px;display:block}</style><input type=checkbox>"#,
+            30.0,
+        );
+        assert!((0..20).all(|x| at(x, 0) == [255, 255, 255] && at(0, x) == [255, 255, 255]));
     }
 
     #[test]

@@ -191,6 +191,15 @@ pub(super) fn first(value: &str) -> Option<BackgroundPosition> {
     Some(Layers::parse(value, DEFAULT)?.first())
 }
 
+/// The first layer's position with `em` taken from `style`.
+pub(super) fn first_in(style: &LayoutStyle, value: &str) -> Option<BackgroundPosition> {
+    let units = Units {
+        em: style.font_size.unwrap_or(16.),
+        ..DEFAULT
+    };
+    Some(Layers::parse(value, units)?.first())
+}
+
 pub(super) fn apply(style: &mut LayoutStyle, value: &str) {
     let Some(layers) = Layers::parse(
         value,

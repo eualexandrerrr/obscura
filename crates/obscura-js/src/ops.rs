@@ -763,6 +763,15 @@ pub struct ObscuraState {
     pub render_resource_notify: Arc<tokio::sync::Notify>,
     #[cfg(feature = "render")]
     pub render_resource_backlog: Vec<(String, Option<ImageRequestProfile>, bool)>,
+    /// Document and DOM generation of the last scan for inserted images, and
+    /// when that scan ran.
+    #[cfg(feature = "render")]
+    pub image_scan: Option<(u64, u64)>,
+    #[cfg(feature = "render")]
+    pub image_scan_at: Option<std::time::Instant>,
+    /// Until when a capture may hold for the most recently started loads.
+    #[cfg(feature = "render")]
+    pub render_resource_wait_until: Option<std::time::Instant>,
     /// One exact-key compiled author stylesheet for this document. Connected
     /// mutations still discard `prepared_render`; the next prepare reuses only
     /// parsing/indexing when ordered CSS source and viewport remain identical.
@@ -1050,6 +1059,12 @@ impl ObscuraState {
             render_resource_notify: Arc::new(tokio::sync::Notify::new()),
             #[cfg(feature = "render")]
             render_resource_backlog: Vec::new(),
+            #[cfg(feature = "render")]
+            image_scan: None,
+            #[cfg(feature = "render")]
+            image_scan_at: None,
+            #[cfg(feature = "render")]
+            render_resource_wait_until: None,
             #[cfg(feature = "render")]
             stylesheet_cache: obscura_render::StylesheetCache::default(),
             #[cfg(feature = "render")]

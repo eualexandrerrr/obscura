@@ -4423,6 +4423,7 @@ impl Page {
                 let notified = notify.notified();
                 tokio::pin!(notified);
                 notified.as_mut().enable();
+                self.js.as_ref().unwrap().load_inserted_images(true);
                 self.queue_pending_render_resources();
                 if self.has_pending_render_resources() {
                     notified.await;
@@ -5578,6 +5579,46 @@ impl Page {
         self.js
             .as_ref()
             .is_some_and(|js| js.has_pending_render_resources())
+    }
+
+    /// Give the images a capture is about to show a short, bounded chance to
+    /// arrive. Returns at once when nothing is loading.
+    #[cfg(feature = "render")]
+    pub async fn wait_for_capture_resources(&mut self) -> usize {
+        let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_millis(1_500);
+        let mut loaded = 0;
+        let Some(js) = self.js.as_ref() else { return 0 };
+        js.load_inserted_images(true);
+        let notify = js.render_resource_notify();
+        loop {
+            let notified = notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            loaded += self.queue_pending_render_resources();
+            let Some(wait) = self.js.as_ref().and_then(|js| js.capture_resource_wait()) else {
+                break;
+            };
+            let until = (tokio::time::Instant::now() + wait).min(deadline);
+            if tokio::time::timeout_at(until, notified).await.is_err() {
+                loaded += self.drain_render_resource_results();
+                break;
+            }
+        }
+        loaded
+    }
+
+    /// Load what the capture that just ran asked for and did not have. Returns
+    /// whether any of it arrived, which makes another paint worthwhile.
+    #[cfg(feature = "render")]
+    pub async fn load_resources_missed_by_capture(&mut self) -> bool {
+        let Some(js) = self.js.as_ref() else { return false };
+        let before = js.render_resource_wait_until();
+        let loaded = self.queue_pending_render_resources();
+        let after = self.js.as_ref().and_then(|js| js.render_resource_wait_until());
+        if before == after {
+            return loaded > 0;
+        }
+        loaded + self.wait_for_capture_resources().await > 0
     }
 
     /// Seed the renderer cache through the owning page transport and wait up
