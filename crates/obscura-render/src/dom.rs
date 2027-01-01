@@ -78,6 +78,12 @@ fn text_width(
 struct NativeButtonIntrinsicContent {
     text: String,
     atomic_width: f32,
+    /// An in-flow element is rendered inside the button, so only a real layout
+    /// of its contents (tracks, gaps, edges, fonts) gives the right width.
+    structured: bool,
+    /// The button is a block-level box in a block container, where `auto`
+    /// would otherwise fill the line.
+    fit: bool,
 }
 
 /// Collect the normal-flow content that contributes to an auto-sized
@@ -129,6 +135,7 @@ fn native_button_intrinsic_content(
         }) {
             return;
         }
+        content.structured = true;
 
         let outer_width = |style: &crate::LayoutStyle, width: f32| {
             let horizontal_edges =
@@ -6422,6 +6429,9 @@ fn layout_dom_once(
                         _ => None,
                     };
                 }
+                if let Some(crate::BaselineShift::Length(length)) = &mut style.baseline_shift {
+                    *length = length.resolve(em_px, root_fs, vw, vh);
+                }
                 match style.letter_spacing {
                     Some(spacing) if spacing.is_finite() => inh.letter_spacing = spacing,
                     _ => style.letter_spacing = Some(inh.letter_spacing),
@@ -7226,14 +7236,16 @@ fn layout_dom_once(
                 (element.local.as_ref() == "button"
                     && style.width == crate::Dimension::Auto
                     && !absolute_control_stretch(style).0
+                    && !stretches_in_column_flex(tree, id, style, &styles)
                     && container_auto_inline_size(tree, id, style, &styles)
                         != ContainerAutoInlineSize::StretchedGridItem)
                     .then(|| {
                         let font_size = style.font_size.unwrap_or(13.333_333).max(1.0);
-                        (
-                            id,
-                            native_button_intrinsic_content(tree, id, &styles, font_size),
-                        )
+                        let mut content =
+                            native_button_intrinsic_content(tree, id, &styles, font_size);
+                        content.fit = container_auto_inline_size(tree, id, style, &styles)
+                            == ContainerAutoInlineSize::FillAvailable;
+                        (id, content)
                     })
             })
             .collect();
@@ -7264,7 +7276,14 @@ fn layout_dom_once(
             let Some(element) = node.as_element() else {
                 continue;
             };
-            if element.local.as_ref() == "button"
+            let structured_button = native_button_contents
+                .get(&id)
+                .filter(|content| content.structured);
+            if let Some(content) = structured_button {
+                if style.width_intrinsic.is_none() {
+                    style.width_fit_content |= content.fit;
+                }
+            } else if element.local.as_ref() == "button"
                 && style.width == crate::Dimension::Auto
                 && native_button_contents.contains_key(&id)
             {
@@ -8269,9 +8288,10 @@ fn layout_dom_once(
                     root_fs,
                     vw,
                     vh,
-                    |tree, resolved_styles, phase| match phase {
+                    |taffy_tree, resolved_styles, phase| {
+                        match phase {
                         DeferredFlexReflowPhase::Layout => {
-                            let _ = tree.compute_layout_with_measure_context(
+                            let _ = taffy_tree.compute_layout_with_measure_context(
                                 taffy_root,
                                 available,
                                 &mut measure,
@@ -8279,7 +8299,7 @@ fn layout_dom_once(
                         }
                         DeferredFlexReflowPhase::FitContent => {
                             if apply_fit_content_widths(
-                                tree,
+                                taffy_tree,
                                 &id_map,
                                 resolved_styles,
                                 initial_cb_width,
@@ -8296,13 +8316,29 @@ fn layout_dom_once(
                                     tree.layout(node).ok().map(|layout| layout.size.width)
                                 },
                             ) {
-                                let _ = tree.compute_layout_with_measure_context(
+                                let _ = taffy_tree.compute_layout_with_measure_context(
                                     taffy_root,
                                     available,
                                     &mut measure,
                                 );
                             }
                         }
+                        }
+                        refit_deferred_fixed_tables(
+                            tree,
+                            taffy_tree,
+                            &id_map,
+                            &ifc_items,
+                            resolved_styles,
+                            &deferred_cyclic_inline_sizes,
+                            |taffy_tree| {
+                                let _ = taffy_tree.compute_layout_with_measure_context(
+                                    taffy_root,
+                                    available,
+                                    &mut measure,
+                                );
+                            },
+                        );
                     },
                 );
                 if apply_multicol_balance(&mut taffy_tree, &ifc_items.multicol) {
@@ -8930,6 +8966,28 @@ struct FlattenedPiece {
     block: bool,
 }
 
+/// Content-box left edge and width of the box that lays out a flattened inline.
+#[cfg(feature = "paint")]
+fn flattened_container_extent(
+    tree: &DomTree,
+    id: NodeId,
+    rects: &HashMap<NodeId, Rect>,
+    styles: &HashMap<NodeId, crate::LayoutStyle>,
+) -> Option<(f32, f32)> {
+    let mut parent = rendered_parent(tree, id);
+    while let Some(container) = parent {
+        let style = styles.get(&container)?;
+        if !style.display_contents && !style.ignores_used_box_sizes() {
+            let rect = rects.get(&container)?;
+            let left = style.padding.left + style.border.left;
+            let right = style.padding.right + style.border.right;
+            return Some((rect.x + left, (rect.width - left - right).max(0.0)));
+        }
+        parent = rendered_parent(tree, container);
+    }
+    None
+}
+
 /// Inline wrappers flattened into their parent's line own no Taffy node, and
 /// unless the line is one shaped item nothing else records where they ended up.
 /// Rebuild their per-line boxes from the words and boxes they contain.
@@ -8995,8 +9053,14 @@ fn restore_flattened_inline_fragments(
                 } else {
                     (child_style.margin.left, child_style.margin.right)
                 };
+                // The anonymous box around a block inside an inline fills the
+                // container, whatever the block's own width and margins are.
+                let (x, width) = block
+                    .then(|| flattened_container_extent(tree, id, rects, styles))
+                    .flatten()
+                    .unwrap_or((rect.x - left, rect.width + left + right));
                 pieces.push(FlattenedPiece {
-                    rect: Rect { x: rect.x - left, width: rect.width + left + right, ..rect },
+                    rect: Rect { x, width, ..rect },
                     baseline: rect.y + rect.height + child_style.margin.bottom,
                     text: false,
                     block,
@@ -9069,6 +9133,55 @@ fn restore_flattened_inline_fragments(
 }
 
 #[cfg(feature = "paint")]
+/// Distance `vertical-align` moves this box down from its parent's baseline.
+fn baseline_shift_offset(
+    tree: &DomTree,
+    id: NodeId,
+    styles: &HashMap<NodeId, crate::LayoutStyle>,
+) -> f32 {
+    let Some(style) = styles.get(&id) else { return 0.0 };
+    let Some(shift) = style.baseline_shift else { return 0.0 };
+    let parent_font_size = rendered_parent(tree, id)
+        .and_then(|parent| styles.get(&parent)?.font_size)
+        .unwrap_or(16.0);
+    shift.used_offset(parent_font_size, || crate::inline::used_line_height(style))
+}
+
+/// Move the flattened boxes of an inline by its `vertical-align` distance.
+/// The line keeps its height, as it does for a relatively positioned inline.
+fn shift_from_baseline(taffy_tree: &mut TaffyTree<usize>, boxes: &[taffy::NodeId], offset: f32) {
+    if offset == 0.0 {
+        return;
+    }
+    for &node in boxes {
+        let Ok(current) = taffy_tree.style(node) else { continue };
+        if current.position != taffy::Position::Relative {
+            continue;
+        }
+        let top = current.inset.top;
+        let own = if top.is_auto() {
+            let bottom = current.inset.bottom.into_raw();
+            if !current.inset.bottom.is_auto() {
+                if !bottom.is_length_or_percentage() || bottom.uses_percentage() {
+                    continue;
+                }
+                -bottom.value()
+            } else {
+                0.0
+            }
+        } else {
+            let top = top.into_raw();
+            if !top.is_length_or_percentage() || top.uses_percentage() {
+                continue;
+            }
+            top.value()
+        };
+        let mut shifted = current.clone();
+        shifted.inset.top = length(own + offset);
+        let _ = taffy_tree.set_style(node, shifted);
+    }
+}
+
 fn folded_inline_relative_offset(
     tree: &DomTree,
     owner: NodeId,
@@ -9115,6 +9228,7 @@ fn folded_inline_relative_offset(
         if !style.ignores_used_box_sizes() {
             break;
         }
+        offset.1 += baseline_shift_offset(tree, id, styles);
         if style.position == Some(taffy::Position::Relative) && !style.position_sticky {
             let basis = containing_block_size(tree, id, rects, styles);
             let resolve = |value: Option<crate::Dimension>, horizontal: bool| match value {
@@ -11526,6 +11640,7 @@ fn build_any(
                 let _ = taffy_tree.set_style(leaf, spaced);
             }
         }
+        shift_from_baseline(taffy_tree, &leaves, baseline_shift_offset(tree, id, styles));
         return leaves;
     }
     let Some(inner) = build(
@@ -11544,6 +11659,9 @@ fn build_any(
             None => None,
         }
     });
+    if styles.get(&id).is_some_and(crate::is_inline_level_box) {
+        shift_from_baseline(taffy_tree, &[inner], baseline_shift_offset(tree, id, styles));
+    }
     let needs_outer = styles.get(&id).is_some_and(|style| {
         style.is_inline_block
             && matches!(style.display, crate::Display::Flex | crate::Display::Grid)
@@ -13939,6 +14057,38 @@ fn assign_native_control_size(
 /// Classify how an auto inline-size is resolved. Stretched grid items need
 /// their intrinsic contribution contained without replacing the final auto
 /// size that stretch alignment consumes.
+/// Whether an auto-width item takes the full cross size of a column flexbox.
+fn stretches_in_column_flex(
+    tree: &DomTree,
+    id: NodeId,
+    style: &crate::LayoutStyle,
+    styles: &HashMap<NodeId, crate::LayoutStyle>,
+) -> bool {
+    if matches!(style.position, Some(taffy::Position::Absolute))
+        || style.width_fit_content
+        || style.width_intrinsic.is_some()
+        || style.margin_auto[1]
+        || style.margin_auto[3]
+    {
+        return false;
+    }
+    let mut parent = rendered_parent(tree, id).and_then(|parent| Some((parent, styles.get(&parent)?)));
+    while let Some((parent_id, parent_style)) = parent {
+        if !parent_style.display_contents {
+            return parent_style.display == crate::Display::Flex
+                && !parent_style.internal_flex_container
+                && matches!(
+                    parent_style.flex_direction,
+                    Some(taffy::FlexDirection::Column | taffy::FlexDirection::ColumnReverse)
+                )
+                && used_flex_alignment(style.align_self, parent_style.align_items)
+                    == taffy::AlignSelf::STRETCH;
+        }
+        parent = rendered_parent(tree, parent_id).and_then(|id| Some((id, styles.get(&id)?)));
+    }
+    false
+}
+
 fn container_auto_inline_size(
     tree: &DomTree,
     id: NodeId,
@@ -14391,6 +14541,109 @@ fn defer_cyclic_flex_inline_sizes(
     deferred
 }
 
+/// Whether `id`, or a box between it and `ancestor`, is absolutely positioned.
+/// Such a subtree adds nothing to the intrinsic size of `ancestor`.
+fn leaves_flow_before(
+    tree: &DomTree,
+    id: NodeId,
+    ancestor: NodeId,
+    styles: &HashMap<NodeId, crate::LayoutStyle>,
+) -> bool {
+    let mut current = Some(id);
+    while let Some(node) = current {
+        if node == ancestor {
+            return false;
+        }
+        if styles
+            .get(&node)
+            .is_some_and(|style| style.position == Some(taffy::Position::Absolute))
+        {
+            return true;
+        }
+        current = rendered_parent(tree, node);
+    }
+    false
+}
+
+/// Share the final width of each `table-layout: fixed` table whose own width
+/// was deferred inside a flex item. Its tracks were first sized against the
+/// neutral intrinsic width, which leaves only the absolute columns. Outer
+/// tables go first because they decide the width of the ones they contain.
+#[cfg(feature = "paint")]
+fn refit_deferred_fixed_tables(
+    tree: &DomTree,
+    taffy_tree: &mut TaffyTree<usize>,
+    id_map: &HashMap<taffy::NodeId, NodeId>,
+    ifc_items: &IfcRegistry,
+    styles: &HashMap<NodeId, crate::LayoutStyle>,
+    deferred: &[DeferredCyclicInlineSize],
+    mut relayout: impl FnMut(&mut TaffyTree<usize>),
+) {
+    let widths: HashSet<NodeId> = deferred
+        .iter()
+        .filter(|entry| entry.slot == 0)
+        .map(|entry| entry.node)
+        .collect();
+    let mut tables: Vec<(usize, taffy::NodeId, NodeId)> = ifc_items
+        .fixed_table_cols
+        .iter()
+        .filter(|(_, columns)| !columns.is_empty())
+        .filter_map(|(&node, _)| {
+            let dom = *id_map.get(&node)?;
+            widths
+                .contains(&dom)
+                .then(|| (table_ancestor_depth(tree, dom, styles), node, dom))
+        })
+        .collect();
+    tables.sort_by_key(|(depth, _, _)| *depth);
+
+    let mut start = 0usize;
+    while start < tables.len() {
+        let depth = tables[start].0;
+        let end = start + tables[start..].partition_point(|table| table.0 == depth);
+        let mut changed = false;
+        for &(_, node, dom) in &tables[start..end] {
+            let (Some(style), Ok(layout), Ok(current)) =
+                (styles.get(&dom), taffy_tree.layout(node), taffy_tree.style(node))
+            else {
+                continue;
+            };
+            let columns = &ifc_items.fixed_table_cols[&node];
+            let edges = table_inline_outer_edges(style, ifc_items.collapsed.tables.get(&dom));
+            let gaps = table_spacing(style).0 * (columns.len() - 1) as f32;
+            let outer = layout.size.width;
+            let tracks = distribute_fixed_table_columns((outer - edges - gaps).max(0.0), columns);
+            let required = tracks.iter().sum::<f32>() + edges + gaps;
+            let template: Vec<_> = tracks.into_iter().map(fixed_table_track).collect();
+            let mut refit = current.clone();
+            refit.grid_template_columns = template;
+            if required > outer + 0.5 {
+                refit.size.width = length(if style.box_sizing == crate::BoxSizing::ContentBox {
+                    (required - edges).max(0.0)
+                } else {
+                    required
+                });
+            }
+            if refit != *current {
+                changed = true;
+                let _ = taffy_tree.set_style(node, refit);
+            }
+        }
+        if changed {
+            relayout(taffy_tree);
+        }
+        start = end;
+    }
+}
+
+#[cfg(feature = "paint")]
+fn fixed_table_track(width: f32) -> taffy::GridTemplateComponent<String> {
+    taffy::GridTemplateComponent::Single(taffy::MinMax {
+        min: taffy::MinTrackSizingFunction::length(width),
+        max: taffy::MaxTrackSizingFunction::length(width),
+    })
+}
+
 fn resolve_deferred_flex_inline_sizes<F>(
     tree: &DomTree,
     taffy_tree: &mut TaffyTree<usize>,
@@ -14455,6 +14708,7 @@ where
             let natural_floor = deferred
                 .iter()
                 .filter(|entry| entry.flex_item == flex_item && entry.slot == 0)
+                .filter(|entry| !leaves_flow_before(tree, entry.node, flex_item, styles))
                 .filter_map(|entry| styles.get(&entry.node))
                 .filter_map(|style| style.replaced_intrinsic)
                 .filter_map(|metadata| metadata.natural_size())
@@ -19088,6 +19342,38 @@ mod tests {
             "the in-flow 16px SVG and horizontal padding must contribute: {:?}",
             rect("icon")
         );
+    }
+
+    #[test]
+    fn native_button_width_follows_the_layout_of_its_contents() {
+        let tree = parse_html(
+            r#"<style>
+                html,body{margin:0}
+                button{font-size:16px;padding:0 8px;border:0}
+                i{display:block;width:20px;height:10px}
+                .row{display:flex;gap:6px}
+                .column{display:flex;flex-direction:column;width:300px}
+              </style>
+              <button id="tracks"><span style="display:grid;grid-template-columns:min-content auto"><i></i><i></i></span></button>
+              <button id="gaps" class="row"><i></i><i></i></button>
+              <button id="edges"><div style="padding:0 5px"><i></i></div></button>
+              <button id="stacked"><i></i><i></i></button>
+              <div class="column"><button id="stretched">a</button><button id="stretched-box"><i></i></button></div>
+              <div class="column" style="align-items:center"><button id="centered"><i></i></button></div>"#,
+        );
+        let laid = layout_dom(&tree, (800.0, 600.0));
+        for (id, width) in [
+            ("tracks", 56.0),
+            ("gaps", 62.0),
+            ("edges", 46.0),
+            ("stacked", 36.0),
+            ("stretched", 300.0),
+            ("stretched-box", 300.0),
+            ("centered", 36.0),
+        ] {
+            let rect = laid.rects[&tree.get_element_by_id(id).unwrap()];
+            assert!((rect.width - width).abs() < 0.1, "{id}: {rect:?}, expected {width}");
+        }
     }
 
     #[test]
@@ -23944,6 +24230,71 @@ mod tests {
     }
 
     #[test]
+    fn superscripts_and_subscripts_leave_the_baseline() {
+        let tree = parse_html(
+            r#"<style>html,body{margin:0}p{margin:0;font:15px/30px sans-serif}
+               i,sup,sub{font-size:15px;font-style:normal}</style>
+               <p>a<i id="plain">b</i><sup id="sup">b</sup><sub id="sub">b</sub>
+               <i id="length" style="vertical-align:5px">b</i>
+               <i id="percent" style="vertical-align:-20%">b</i>
+               <sup id="reset" style="vertical-align:baseline">b</sup>
+               <sup><a id="nested">b</a></sup></p>
+               <p>c<small id="small" style="font-size:smaller">d</small><big id="big">e</big></p>"#,
+        );
+        let laid = layout_dom(&tree, (800.0, 200.0));
+        let y = |id: &str| laid.rects[&tree.get_element_by_id(id).unwrap()].y;
+        let size = |id: &str| laid.styles[&tree.get_element_by_id(id).unwrap()].font_size.unwrap();
+        let plain = y("plain");
+        for (id, offset) in [
+            ("sup", -6.0),
+            ("sub", 4.0),
+            ("length", -5.0),
+            ("percent", 6.0),
+            ("reset", 0.0),
+            ("nested", -6.0),
+        ] {
+            assert!((y(id) - plain - offset).abs() < 0.6, "{id}: {} {plain}", y(id));
+        }
+        assert!((size("small") - 12.5).abs() < 0.01);
+        assert!((size("big") - 18.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn superscript_beside_an_image_leaves_the_baseline() {
+        let tree = parse_html(
+            r#"<style>html,body{margin:0}p{margin:0;font:15px/30px sans-serif}
+               i,sup{font-size:15px;font-style:normal}</style>
+               <p><img width="10" height="10"><i id="plain">b</i><sup id="sup">b</sup></p>"#,
+        );
+        let laid = layout_dom(&tree, (800.0, 200.0));
+        let y = |id: &str| laid.rects[&tree.get_element_by_id(id).unwrap()].y;
+        assert!((y("sup") - y("plain") + 6.0).abs() < 0.6, "{} {}", y("sup"), y("plain"));
+    }
+
+    #[test]
+    fn image_in_an_absolute_panel_does_not_widen_the_flex_item() {
+        let tree = parse_html(
+            r#"<style>
+               html, body { margin:0 }
+               #menu { display:flex; width:800px }
+               #item { position:relative }
+               #label { width:90px; height:20px }
+               #panel { position:absolute; top:20px; left:0; width:300px }
+               #art { display:block; width:100%; height:auto }
+               </style>
+               <div id="menu"><div id="item"><div id="label"></div>
+                 <div id="panel"><img id="art" src="card.png"></div></div></div>"#,
+        );
+        let art = tree.get_element_by_id("art").unwrap();
+        let mut intrinsic = HashMap::new();
+        intrinsic.insert(art, (480.0, 240.0));
+        let laid = layout_dom_with_images(&tree, (800.0, 300.0), &intrinsic);
+        let width = |id: &str| laid.rects[&tree.get_element_by_id(id).unwrap()].width;
+        assert!((width("item") - 90.0).abs() < 0.1, "{}", width("item"));
+        assert!((width("art") - 300.0).abs() < 0.1, "{}", width("art"));
+    }
+
+    #[test]
     fn final_flex_reflow_finalizes_fit_content_before_descendant_calc() {
         let tree = parse_html(
             r#"<style>
@@ -24860,6 +25211,41 @@ mod tests {
     }
 
     #[test]
+    fn fixed_percentage_table_in_a_flex_item_shares_the_final_width() {
+        let tree = parse_html(
+            r#"<style>
+                html,body { margin:0 }
+                .row { display:flex; width:800px }
+                .item { flex:1 }
+                table { table-layout:fixed; width:100%; border-spacing:0 }
+                td { height:30px; padding:0; border:0 }
+            </style>
+            <div class="row"><div class="item"><table id="table">
+              <tr><td id="name" style="width:40%"></td><td id="message"></td>
+                  <td id="date" style="width:136px"></td></tr>
+            </table></div></div>
+            <div class="row"><div class="item"><table id="outer">
+              <tr><td><table id="inner"><tr><td id="left"></td>
+                  <td id="right" style="width:100px"></td></tr></table></td></tr>
+            </table></div></div>"#,
+        );
+        let laid = layout_dom(&tree, (800.0, 300.0));
+        let width = |id: &str| laid.rects[&tree.get_element_by_id(id).unwrap()].width;
+        for (id, expected) in [
+            ("table", 800.0),
+            ("name", 320.0),
+            ("message", 344.0),
+            ("date", 136.0),
+            ("outer", 800.0),
+            ("inner", 800.0),
+            ("left", 700.0),
+            ("right", 100.0),
+        ] {
+            assert!((width(id) - expected).abs() <= 0.5, "{id}: {}", width(id));
+        }
+    }
+
+    #[test]
     fn fixed_columns_win_over_first_row_spanning_cell_widths() {
         let tree = parse_html(
             r#"<style>
@@ -25517,7 +25903,8 @@ mod tests {
             <div><i></i><a id="link">plain</a><span id="outer"><b id="inner">x</b> y</span></div>
             <div><i></i><a id="spaced" style="padding:0 5px">a</a><a id="next">b</a></div>
             <div><a id="image"><i></i></a></div>
-            <a id="block"><div style="height:50px"></div></a>"#,
+            <a id="block"><div style="height:50px"></div></a>
+            <div style="padding:0 10px"><a id="inset"><div style="height:5px;width:60px;margin:0 36px"></div></a></div>"#,
         );
         let laid = layout_dom(&tree, (400.0, 300.0));
         let rect = |id: &str| laid.rects[&tree.get_element_by_id(id).unwrap()];
@@ -25532,6 +25919,8 @@ mod tests {
         close(rect("image").width, 30.0);
         let block = rect("block");
         assert_eq!((block.x, block.width, block.height), (0.0, 400.0, 50.0));
+        let inset = rect("inset");
+        assert_eq!((inset.x, inset.width, inset.height), (10.0, 380.0, 5.0));
     }
 
     #[cfg(feature = "paint")]

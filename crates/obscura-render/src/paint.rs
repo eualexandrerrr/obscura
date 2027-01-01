@@ -2653,13 +2653,15 @@ impl PreparedRender {
         }
         out.insert(
             "vertical-align",
-            match style.vertical_align {
-                Some(crate::VerticalAlign::Top) => "top",
-                Some(crate::VerticalAlign::Middle) => "middle",
-                Some(crate::VerticalAlign::Bottom) => "bottom",
-                None => "baseline",
-            }
-            .to_string(),
+            match (style.baseline_shift, style.vertical_align) {
+                (Some(crate::BaselineShift::Super), _) => "super".to_string(),
+                (Some(crate::BaselineShift::Sub), _) => "sub".to_string(),
+                (Some(crate::BaselineShift::Length(length)), _) => dimension_css(length, "baseline"),
+                (None, Some(crate::VerticalAlign::Top)) => "top".to_string(),
+                (None, Some(crate::VerticalAlign::Middle)) => "middle".to_string(),
+                (None, Some(crate::VerticalAlign::Bottom)) => "bottom".to_string(),
+                (None, None) => "baseline".to_string(),
+            },
         );
         out.insert(
             "text-transform",
@@ -6361,7 +6363,11 @@ fn paint_laid_dom_scrolled(
         // List-item marker (bullet or number), drawn in the indent to the left
         // of the item's content box. `list_style` is inherited and resolved,
         // so `None` (e.g. a nav `<ul style="list-style:none">`) suppresses it.
-        if name.local.as_ref() == "li" {
+        // An inline, flex or grid `li` is not a list item and has no marker.
+        if name.local.as_ref() == "li"
+            && style.display == crate::Display::Block
+            && !crate::is_inline_level_box(style)
+        {
             if let Some(marker) = list_marker_text(tree, nid, style.list_style) {
                 let fsize = style.font_size.unwrap_or(16.0);
                 let color = style.color.unwrap_or([0, 0, 0, 255]);
@@ -20389,7 +20395,8 @@ mod tests {
             r#"<style>#set{vertical-align:middle;list-style-type:square;
                  border-collapse:collapse;table-layout:fixed;text-transform:uppercase}</style>
                <table id="set"><tr><td>x</td></tr></table>
-               <div id="unset">a</div>"#,
+               <div id="unset">a</div>
+               <p>a<sup id="raised">b</sup><b id="lowered" style="vertical-align:-.25em">c</b></p>"#,
         );
         let mut resources = RenderResourceCache::default();
         let prepared =
@@ -20409,6 +20416,8 @@ mod tests {
 
         let unset = computed("unset");
         assert_eq!(unset["vertical-align"], "baseline");
+        assert_eq!(computed("raised")["vertical-align"], "super");
+        assert_eq!(computed("lowered")["vertical-align"], "-4px");
         assert_eq!(unset["list-style-type"], "disc");
         assert_eq!(unset["border-collapse"], "separate");
         assert_eq!(unset["table-layout"], "auto");
@@ -23190,6 +23199,31 @@ mod tests {
             out[rec + 12..rec + 16].copy_from_slice(&unpadded_len.to_be_bytes());
         }
         out
+    }
+
+    #[test]
+    fn only_block_list_items_paint_a_marker() {
+        let inked = |display: &str| {
+            let tree = parse_html(&format!(
+                "<!doctype html><style>body{{margin:0;background:white}}\
+                 ul{{margin:0;padding:0 0 0 60px}}li{{color:blue;font:20px/32px sans-serif}}\
+                 span{{color:white}}</style>\
+                 <ul><li style='display:{display}'><span>content</span></li></ul>"
+            ));
+            let mut resources = RenderResourceCache::default();
+            let mut prepared = prepare_dom(&tree, (200.0, 60.0), None, &mut resources).unwrap();
+            let scroll = prepared.resolve_scroll_state(&tree, (0.0, 0.0), &HashMap::new());
+            let pixmap = paint_prepared_region_with_scroll(&tree, &mut prepared, &mut resources,
+                &scroll, CaptureRegion::new(0.0, 0.0, 200.0, 60.0, 1.0)).unwrap();
+            (0..pixmap.height()).any(|y| (0..pixmap.width()).any(|x| {
+                let p = pixmap.pixel(x, y).unwrap();
+                p.blue() > 150 && p.red() < 120 && p.green() < 120
+            }))
+        };
+        assert!(inked("list-item"));
+        for display in ["inline", "inline-block", "flex", "grid"] {
+            assert!(!inked(display), "{display}");
+        }
     }
 
     #[test]

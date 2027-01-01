@@ -55,6 +55,16 @@ pub fn ua_style(tag: &str) -> LayoutStyle {
         "tr" => Display::Flex,
         _ => Display::Block,
     };
+    if matches!(tag, "sub" | "sup" | "small") {
+        style.font_size_raw = Some(crate::Dimension::Em(1.0 / 1.2));
+    } else if tag == "big" {
+        style.font_size_raw = Some(crate::Dimension::Em(1.2));
+    }
+    if tag == "sup" {
+        style.baseline_shift = Some(crate::BaselineShift::Super);
+    } else if tag == "sub" {
+        style.baseline_shift = Some(crate::BaselineShift::Sub);
+    }
     if tag == "slot" {
         // HTML's UA sheet makes a slot transparent to box generation; its
         // assigned nodes or fallback children participate at the slot's
@@ -1014,6 +1024,7 @@ fn apply_value(style: &mut LayoutStyle, name: &str, value: &str) {
                     | "grid"
                     | "inline-grid"
                     | "block"
+                    | "list-item"
                     | "flow-root"
                     | "table"
                     | "inline-table"
@@ -1061,7 +1072,7 @@ fn apply_value(style: &mut LayoutStyle, name: &str, value: &str) {
                     style.display = crate::Display::Grid;
                     style.is_inline_block = true;
                 }
-                "block" | "block math" => style.display = crate::Display::Block,
+                "block" | "block math" | "list-item" => style.display = crate::Display::Block,
                 "flow-root" => {
                     style.display = crate::Display::Block;
                     style.flow_root = true;
@@ -1940,13 +1951,24 @@ fn apply_value(style: &mut LayoutStyle, name: &str, value: &str) {
             };
         }
         "vertical-align" => {
-            style.vertical_align = match value.trim().to_ascii_lowercase().as_str() {
-                "top" | "baseline" | "text-top" => Some(crate::VerticalAlign::Top),
-                "middle" => Some(crate::VerticalAlign::Middle),
-                "bottom" | "text-bottom" => Some(crate::VerticalAlign::Bottom),
+            let lower = value.trim().to_ascii_lowercase();
+            let (align, shift) = match lower.as_str() {
+                "top" | "baseline" | "text-top" => (Some(crate::VerticalAlign::Top), None),
+                "middle" => (Some(crate::VerticalAlign::Middle), None),
+                "bottom" | "text-bottom" => (Some(crate::VerticalAlign::Bottom), None),
                 // sub/super/lengths are text-level; leave the cell default.
-                _ => style.vertical_align,
+                "super" => (style.vertical_align, Some(crate::BaselineShift::Super)),
+                "sub" => (style.vertical_align, Some(crate::BaselineShift::Sub)),
+                "initial" | "unset" => (style.vertical_align, None),
+                other => match baseline_length(other) {
+                    Some(length) => {
+                        (style.vertical_align, Some(crate::BaselineShift::Length(length)))
+                    }
+                    None => (style.vertical_align, style.baseline_shift),
+                },
             };
+            style.vertical_align = align;
+            style.baseline_shift = shift;
         }
         "list-style-type" => {
             style.list_style =
@@ -3416,8 +3438,8 @@ fn supports_conservative_known_value(name: &str, value: &str) -> bool {
         ),
         "vertical-align" => matches!(
             lower.as_str(),
-            "top" | "baseline" | "text-top" | "middle" | "bottom" | "text-bottom"
-        ),
+            "top" | "baseline" | "text-top" | "middle" | "bottom" | "text-bottom" | "super" | "sub"
+        ) || baseline_length(&lower).is_some(),
         "caption-side" => matches!(lower.as_str(), "top" | "bottom"),
         "border-collapse" => matches!(lower.as_str(), "collapse" | "separate"),
         "border-spacing" => dimensions(value, false, 2),
@@ -7458,6 +7480,10 @@ fn apply_font_size(style: &mut LayoutStyle, value: &str) {
             if let Some(px) = font_size_keyword(value.trim()) {
                 style.font_size = Some(px);
                 style.font_size_raw = None;
+            } else if value.eq_ignore_ascii_case("smaller") || value.eq_ignore_ascii_case("larger") {
+                let ratio = if value.eq_ignore_ascii_case("larger") { 1.2 } else { 1.0 / 1.2 };
+                style.font_size = None;
+                style.font_size_raw = Some(crate::Dimension::Em(ratio));
             }
         }
         rel => {
@@ -7492,6 +7518,15 @@ fn apply_word_spacing(style: &mut LayoutStyle, value: &str) {
         }
         None => {}
     }
+}
+
+/// The `<length-percentage>` form of `vertical-align`.
+fn baseline_length(value: &str) -> Option<crate::Dimension> {
+    if let Some(percent) = value.strip_suffix('%') {
+        let percent = percent.trim_end().parse::<f32>().ok().filter(|value| value.is_finite())?;
+        return Some(crate::Dimension::Percent(percent / 100.0));
+    }
+    parse_single_length(value)
 }
 
 fn parse_single_length(value: &str) -> Option<crate::Dimension> {

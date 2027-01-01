@@ -2710,6 +2710,8 @@ impl TextEngine {
                     0.0
                 };
                 let alignment_shift = line_edge_alignment_shift(item, line_start, line_end);
+                // Only this line can already hold a fragment of the same owner.
+                let line_fragments = out.len();
                 for owner in &item.owner_boxes {
                     let empty = owner.start == owner.end;
                     let intersects = if empty {
@@ -2745,11 +2747,10 @@ impl TextEngine {
                     let x = item.origin.0 + first_line_offset + alignment_shift + raw_left;
                     let width = (raw_right - raw_left).max(0.0);
                     let baseline_y = item.origin.1 + run.line_y;
-                    if let Some(existing) = out.iter_mut().find(|fragment| {
-                        fragment.owner == owner.owner
-                            && fragment.item_index == item_index
-                            && fragment.line_index == line_index
-                    }) {
+                    if let Some(existing) = out[line_fragments..]
+                        .iter_mut()
+                        .find(|fragment| fragment.owner == owner.owner)
+                    {
                         let left = existing.x.min(x);
                         let right = (existing.x + existing.width).max(x + width);
                         existing.x = left;

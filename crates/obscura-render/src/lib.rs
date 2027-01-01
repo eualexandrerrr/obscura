@@ -1618,6 +1618,9 @@ pub struct LayoutStyle {
     /// cells inherit it); obscura applies it as main-axis alignment of the
     /// cell's flex-column stand-in. `None` on non-cell elements.
     pub vertical_align: Option<VerticalAlign>,
+    /// `vertical-align: super`, `sub`, a length or a percentage: how far an
+    /// inline-level box moves from its parent's baseline. Not inherited.
+    pub baseline_shift: Option<BaselineShift>,
     /// `z-index` on a positioned element. `None` is `auto` (tree order). A
     /// non-zero value lifts the element's whole subtree into a separate paint
     /// layer: negatives under the normal flow, positives above it, sorted.
@@ -2063,6 +2066,30 @@ pub enum VerticalAlign {
     Top,
     Middle,
     Bottom,
+}
+
+/// Inline-level `vertical-align` values that move a box off the baseline.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum BaselineShift {
+    Super,
+    Sub,
+    /// Positive raises the box. Percentages refer to its own line height.
+    Length(Dimension),
+}
+
+impl BaselineShift {
+    /// Used distance downwards, in CSS pixels. Font-relative lengths must
+    /// already be resolved on the element that declares them.
+    pub(crate) fn used_offset(self, parent_font_size: f32, line_height: impl FnOnce() -> f32) -> f32 {
+        let offset = match self {
+            BaselineShift::Super => -(parent_font_size / 3.0 + 1.0),
+            BaselineShift::Sub => parent_font_size / 5.0 + 1.0,
+            BaselineShift::Length(Dimension::Px(value)) => -value,
+            BaselineShift::Length(Dimension::Percent(value)) => -value * line_height(),
+            BaselineShift::Length(_) => 0.0,
+        };
+        if offset.is_finite() { offset } else { 0.0 }
+    }
 }
 
 /// `clear`: which floated side(s) an element moves below. Ends the float
