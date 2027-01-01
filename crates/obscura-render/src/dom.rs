@@ -7266,13 +7266,19 @@ fn layout_dom_once(
                 let node = tree.borrow_node(id)?;
                 let element = node.as_element()?;
                 matches!(element.local.as_ref(), "input" | "select" | "textarea").then(|| {
+                    // The UA sheet gives a color well a definite size.
+                    let flexible = !node
+                        .get_attribute("type")
+                        .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("color"));
                     (
                         id,
                         (
                             container_auto_inline_size(tree, id, style, &styles)
-                                == ContainerAutoInlineSize::StretchedGridItem,
+                                == ContainerAutoInlineSize::StretchedGridItem
+                                || (flexible && stretches_in_column_flex(tree, id, style, &styles)),
                             container_auto_block_size(tree, id, style, &styles)
-                                == ContainerAutoBlockSize::StretchedGridItem,
+                                == ContainerAutoBlockSize::StretchedGridItem
+                                || (flexible && stretches_in_row_flex(tree, id, style, &styles)),
                         ),
                     )
                 })
@@ -8137,45 +8143,7 @@ fn layout_dom_once(
                                     col_max[col] = col_max[col].max(cmax);
                                 }
                             }
-                            // Pass 2: a spanning cell that needs more than its columns
-                            // currently give grows them, splitting the shortfall evenly
-                            // across the spanned columns (keeps colspan lining up).
-                            for &(col, span, cmin, cmax) in &measured {
-                                if span <= 1 || col >= ncols {
-                                    continue;
-                                }
-                                let end = (col + span).min(ncols);
-                                let n = (end - col) as f32;
-                                let cur_min: f32 = col_min[col..end].iter().sum();
-                                if cmin > cur_min {
-                                    let add = (cmin - cur_min) / n;
-                                    for w in &mut col_min[col..end] {
-                                        *w += add;
-                                    }
-                                }
-                                let cur_max: f32 = col_max[col..end].iter().sum();
-                                if cmax > cur_max {
-                                    let add = (cmax - cur_max) / n;
-                                    for w in &mut col_max[col..end] {
-                                        *w += add;
-                                    }
-                                }
-                            }
-                            for j in 0..ncols {
-                                if col_max[j] < col_min[j] {
-                                    col_max[j] = col_min[j];
-                                }
-                            }
-                            // Track space is the final table border box minus its
-                            // actual border/padding, the two outer spacing bands,
-                            // and the spacing between columns. Inferring this from
-                            // min-content is wrong when a specified cell/column
-                            // width already inflated that measurement: the fixed
-                            // width gets counted as "overhead", starving later
-                            // auto columns and forcing avoidable text wrapping.
                             let (horizontal_spacing, _) = table_spacing(table_style);
-                            let interior_spacing =
-                                horizontal_spacing * ncols.saturating_sub(1) as f32;
                             // A specified length on a cell/column is a preferred
                             // contribution, not a min-content floor. Preserve the
                             // content minimum and raise only the preferred width so
@@ -8197,6 +8165,63 @@ fn layout_dom_once(
                                         .flatten()
                                 })
                                 .collect();
+                            for j in 0..ncols {
+                                col_max[j] = fixed[j].unwrap_or(col_max[j]).max(col_min[j]);
+                            }
+                            // Pass 2: a spanning cell that needs more than its columns
+                            // currently give grows them the way a table of that width
+                            // would, narrow spans first. The spacing between the
+                            // spanned columns already belongs to the cell.
+                            let mut spanning: Vec<_> = measured
+                                .iter()
+                                .copied()
+                                .filter(|&(col, span, ..)| span > 1 && col < ncols)
+                                .collect();
+                            spanning.sort_by_key(|&(_, span, ..)| span);
+                            for (col, span, cmin, cmax) in spanning {
+                                let end = (col + span).min(ncols);
+                                let inside = horizontal_spacing * (end - col - 1) as f32;
+                                let grow = |wanted: f32, mins: &[f32], maxs: &[f32]| {
+                                    distribute_auto_table_columns(
+                                        wanted - inside,
+                                        mins,
+                                        maxs,
+                                        &fixed[col..end],
+                                        &percentages[col..end],
+                                    )
+                                };
+                                let cur_min: f32 = col_min[col..end].iter().sum();
+                                if cmin - inside > cur_min {
+                                    let widths = grow(cmin, &col_min[col..end], &col_max[col..end]);
+                                    for (width, grown) in col_min[col..end].iter_mut().zip(widths) {
+                                        *width = width.max(grown);
+                                    }
+                                }
+                                for (max, min) in col_max[col..end].iter_mut().zip(&col_min[col..end]) {
+                                    *max = max.max(*min);
+                                }
+                                let cur_max: f32 = col_max[col..end].iter().sum();
+                                if cmax - inside > cur_max {
+                                    let widths = grow(cmax, &col_min[col..end], &col_max[col..end]);
+                                    for (width, grown) in col_max[col..end].iter_mut().zip(widths) {
+                                        *width = width.max(grown);
+                                    }
+                                }
+                            }
+                            for j in 0..ncols {
+                                if col_max[j] < col_min[j] {
+                                    col_max[j] = col_min[j];
+                                }
+                            }
+                            // Track space is the final table border box minus its
+                            // actual border/padding, the two outer spacing bands,
+                            // and the spacing between columns. Inferring this from
+                            // min-content is wrong when a specified cell/column
+                            // width already inflated that measurement: the fixed
+                            // width gets counted as "overhead", starving later
+                            // auto columns and forcing avoidable text wrapping.
+                            let interior_spacing =
+                                horizontal_spacing * ncols.saturating_sub(1) as f32;
                             for j in 0..ncols {
                                 if let Some(width) = fixed[j] {
                                     col_max[j] = width.max(col_min[j]);
@@ -11800,7 +11825,7 @@ fn build_flex_grid_children(
                 EffectiveGridChild::Generated { host, kind } => {
                     let pseudo = effective_grid_child_style(effective_children[index], styles);
                     if let Some((nodes, _)) = build_in_flow_pseudo(
-                        host, kind, pseudo, taffy_tree, words, engine, ifc_items,
+                        tree, styles, host, kind, pseudo, taffy_tree, words, engine, ifc_items,
                     ) {
                         children.extend(nodes);
                     }
@@ -11943,6 +11968,9 @@ fn build_text_words(
             words,
             engine,
             ifc_items,
+            display_text.starts_with(' ')
+                && display_text.len() > 1
+                && keeps_leading_space(tree, node.parent, node.prev_sibling, styles),
         );
         if !shaped.is_empty() {
             return shaped;
@@ -11964,6 +11992,92 @@ fn build_text_words(
     )
 }
 
+/// Whether the inline content that ends at `id` leaves a visible character
+/// (or an atomic box) right before what follows. `None` generates no content,
+/// so the caller keeps looking further back.
+fn ends_without_space(
+    tree: &DomTree,
+    id: NodeId,
+    styles: &HashMap<NodeId, crate::LayoutStyle>,
+) -> Option<bool> {
+    let node = tree.borrow_node(id)?;
+    if let obscura_dom::tree::NodeData::Text { contents } = &node.data {
+        return contents.chars().next_back().map(|last| !last.is_ascii_whitespace());
+    }
+    let name = node.as_element()?.local.as_ref();
+    if name == "br" {
+        return Some(false);
+    }
+    let style = styles.get(&id)?;
+    if style.display == crate::Display::None
+        || style.float.is_some()
+        || matches!(style.position, Some(taffy::Position::Absolute))
+    {
+        return None;
+    }
+    if style.is_inline_block
+        || style.is_replaced_box
+        || style.has_replaced_sizing
+        || matches!(
+            name,
+            "img" | "svg" | "video" | "canvas" | "iframe" | "input" | "select" | "textarea" | "button"
+        )
+    {
+        return Some(style.is_inline_block || style.display == crate::Display::Inline);
+    }
+    if style.display != crate::Display::Inline && !style.display_contents {
+        return Some(false);
+    }
+    let generated = |pseudo: Option<&crate::LayoutStyle>| {
+        pseudo
+            .filter(|pseudo| has_in_flow_generated_pseudo(Some(pseudo)))
+            .and_then(|pseudo| pseudo.before_content.as_deref())
+            .and_then(|text| text.chars().next_back())
+            .map(|last| !last.is_ascii_whitespace())
+    };
+    generated(style.after_pseudo.as_deref())
+        .or_else(|| last_content_ends_without_space(tree, node.last_child, styles))
+        .or_else(|| generated(style.before_pseudo.as_deref()))
+}
+
+fn last_content_ends_without_space(
+    tree: &DomTree,
+    mut sibling: Option<NodeId>,
+    styles: &HashMap<NodeId, crate::LayoutStyle>,
+) -> Option<bool> {
+    while let Some(id) = sibling {
+        if let Some(result) = ends_without_space(tree, id, styles) {
+            return Some(result);
+        }
+        sibling = tree.borrow_node(id)?.prev_sibling;
+    }
+    None
+}
+
+/// Whether a collapsible space that starts the text after `previous` (a child
+/// of `parent`) is rendered: something on the same line must come before it,
+/// and must not already end with a space.
+fn keeps_leading_space(
+    tree: &DomTree,
+    mut parent: Option<NodeId>,
+    mut previous: Option<NodeId>,
+    styles: &HashMap<NodeId, crate::LayoutStyle>,
+) -> bool {
+    loop {
+        if let Some(result) = last_content_ends_without_space(tree, previous, styles) {
+            return result;
+        }
+        let Some(id) = parent else { return false };
+        let Some(style) = styles.get(&id) else { return false };
+        if style.display != crate::Display::Inline || style.is_inline_block {
+            return false;
+        }
+        let Some(node) = tree.borrow_node(id) else { return false };
+        previous = node.prev_sibling;
+        parent = node.parent;
+    }
+}
+
 /// Webfont-aware counterpart to [`build_word_leaves`].
 ///
 /// The general flex-wrap fallback still needs one independently placeable
@@ -11979,10 +12093,29 @@ fn build_shaped_word_leaves(
     words: &mut HashMap<taffy::NodeId, (NodeId, String)>,
     engine: &mut crate::inline::TextEngine,
     ifc_items: &mut IfcRegistry,
+    keep_leading_space: bool,
 ) -> Vec<taffy::NodeId> {
     let mut leaves = Vec::new();
     for token in tokenize_with_spaces(text) {
         if token.trim_ascii().is_empty() {
+            if keep_leading_space && leaves.is_empty() {
+                // Like a whitespace-only text node: width, but no height.
+                let mut space_style = style.clone();
+                space_style.white_space = Some(crate::WhiteSpace::Pre);
+                let Some(item) = engine.push_generated_text(" ", &space_style) else {
+                    return Vec::new();
+                };
+                let space = taffy::Style {
+                    size: taffy::Size {
+                        width: taffy::Dimension::length(engine.measure_word(item).0.max(0.0)),
+                        height: taffy::Dimension::length(0.0),
+                    },
+                    ..Default::default()
+                };
+                let Ok(leaf) = taffy_tree.new_leaf(space) else { return Vec::new() };
+                words.insert(leaf, (source_id, token));
+                leaves.push(leaf);
+            }
             continue;
         }
         // A token normally retains one trailing collapsed space. Shape it as
@@ -12109,8 +12242,11 @@ fn build_pseudo_content(
     words: &mut HashMap<taffy::NodeId, (NodeId, String)>,
     engine: &mut crate::inline::TextEngine,
     ifc_items: &mut IfcRegistry,
+    keep_leading_space: bool,
 ) -> Vec<taffy::NodeId> {
-    let shaped = build_shaped_word_leaves(id, content, style, taffy_tree, words, engine, ifc_items);
+    let shaped = build_shaped_word_leaves(
+        id, content, style, taffy_tree, words, engine, ifc_items, keep_leading_space,
+    );
     if !shaped.is_empty() {
         for item in shaped.iter().filter_map(|&leaf| taffy_tree.get_node_context(leaf)) {
             ifc_items.generated_words.insert(*item, kind);
@@ -12174,6 +12310,8 @@ fn has_in_flow_generated_pseudo(pseudo: Option<&crate::LayoutStyle>) -> bool {
 /// remains part of the surrounding inline run and does not allocate an extra
 /// container.
 fn build_in_flow_pseudo(
+    tree: &DomTree,
+    styles: &HashMap<NodeId, crate::LayoutStyle>,
     host: NodeId,
     kind: GeneratedBoxKind,
     pseudo: Option<&crate::LayoutStyle>,
@@ -12190,8 +12328,18 @@ fn build_in_flow_pseudo(
     }
     let content = pseudo.before_content.as_deref();
     if !pseudo_requires_generated_box(pseudo, content) {
-        let leaves =
-            build_pseudo_content(host, kind, content?, pseudo, taffy_tree, words, engine, ifc_items);
+        let content = content?;
+        let keep_leading_space = content.starts_with(' ')
+            && tree.borrow_node(host).is_some_and(|node| {
+                let inside = match kind {
+                    GeneratedBoxKind::Before => None,
+                    GeneratedBoxKind::After => node.last_child,
+                };
+                keeps_leading_space(tree, Some(host), inside, styles)
+            });
+        let leaves = build_pseudo_content(
+            host, kind, content, pseudo, taffy_tree, words, engine, ifc_items, keep_leading_space,
+        );
         return (!leaves.is_empty()).then_some((leaves, false));
     }
 
@@ -12201,7 +12349,7 @@ fn build_in_flow_pseudo(
         // retaining that text as a measured leaf gives the otherwise-empty
         // generated table a spurious space glyph of intrinsic width.
         .filter(|text| !text.is_empty() && !(pseudo.is_table_box && text.trim().is_empty()))
-        .map(|text| build_pseudo_content(host, kind, text, pseudo, taffy_tree, words, engine, ifc_items))
+        .map(|text| build_pseudo_content(host, kind, text, pseudo, taffy_tree, words, engine, ifc_items, false))
         .unwrap_or_default();
     let mut taffy_style = to_taffy_style(pseudo);
     // A block pseudo's outer participation is block-level, but its generated
@@ -14099,6 +14247,36 @@ fn stretches_in_column_flex(
     false
 }
 
+/// Whether an auto-height item takes the full cross size of a row flexbox.
+fn stretches_in_row_flex(
+    tree: &DomTree,
+    id: NodeId,
+    style: &crate::LayoutStyle,
+    styles: &HashMap<NodeId, crate::LayoutStyle>,
+) -> bool {
+    if matches!(style.position, Some(taffy::Position::Absolute))
+        || style.margin_auto[0]
+        || style.margin_auto[2]
+    {
+        return false;
+    }
+    let mut parent = rendered_parent(tree, id).and_then(|parent| Some((parent, styles.get(&parent)?)));
+    while let Some((parent_id, parent_style)) = parent {
+        if !parent_style.display_contents {
+            return parent_style.display == crate::Display::Flex
+                && !parent_style.internal_flex_container
+                && !matches!(
+                    parent_style.flex_direction,
+                    Some(taffy::FlexDirection::Column | taffy::FlexDirection::ColumnReverse)
+                )
+                && used_flex_alignment(style.align_self, parent_style.align_items)
+                    == taffy::AlignSelf::STRETCH;
+        }
+        parent = rendered_parent(tree, parent_id).and_then(|id| Some((id, styles.get(&id)?)));
+    }
+    false
+}
+
 fn container_auto_inline_size(
     tree: &DomTree,
     id: NodeId,
@@ -15572,6 +15750,18 @@ fn build(
     if style.display == crate::Display::Block && has_in_flow_block_child && !style.legacy_center {
         taffy_style.display = taffy::style::Display::Block;
     }
+    // An empty block has no line to align either. As a flex stand-in its own
+    // top and bottom margins could no longer collapse through it.
+    if style.display == crate::Display::Block
+        && !has_inline_ish_content
+        && !style.is_replaced_box
+        && !style.has_replaced_sizing
+        && dom_children.iter().all(|cid| {
+            styles.get(cid).is_none_or(|child| child.display == crate::Display::None)
+        })
+    {
+        taffy_style.display = taffy::style::Display::Block;
+    }
 
     // A block with mixed inline + block children keeps real block layout:
     // block-level children become direct block children (full available
@@ -15705,6 +15895,8 @@ fn build(
     };
     if !native_float_band {
         if let Some((mut before, _)) = build_in_flow_pseudo(
+            tree,
+            styles,
             id,
             GeneratedBoxKind::Before,
             style.before_pseudo.as_deref(),
@@ -15717,6 +15909,8 @@ fn build(
             child_ids = before;
         }
         if let Some((mut after, _)) = build_in_flow_pseudo(
+            tree,
+            styles,
             id,
             GeneratedBoxKind::After,
             style.after_pseudo.as_deref(),
@@ -15727,6 +15921,21 @@ fn build(
         ) {
             child_ids.append(&mut after);
         }
+    }
+    #[cfg(feature = "paint")]
+    if style.display == crate::Display::Inline
+        && style.is_inline_block
+        && has_inline_ish_content
+        && !has_in_flow_block_child
+        && !has_float_child
+        && taffy_style.display == taffy::style::Display::Flex
+        && taffy_style.flex_direction == taffy::FlexDirection::Row
+        && (style.before_pseudo.is_some() || style.after_pseudo.is_some())
+        && !tree.is_quirks()
+    {
+        align_short_inline_atoms(
+            id, &child_ids, style, taffy_tree, id_map, styles, &ifc_items.generated, engine,
+        );
     }
 
     if style.internal_flex_container
@@ -16145,6 +16354,8 @@ fn build_mixed_block(
     // a real direct child of this block and therefore sits outside the
     // anonymous run wrappers, exactly like an authored block child.
     let before = build_in_flow_pseudo(
+        tree,
+        styles,
         id,
         GeneratedBoxKind::Before,
         style.before_pseudo.as_deref(),
@@ -16154,6 +16365,8 @@ fn build_mixed_block(
         ifc_items,
     );
     let after = build_in_flow_pseudo(
+        tree,
+        styles,
         id,
         GeneratedBoxKind::After,
         style.after_pseudo.as_deref(),
@@ -16811,6 +17024,31 @@ fn align_short_inline_atoms(
     engine: &crate::inline::TextEngine,
 ) {
     let mut strut = None;
+    // An inline-flex or inline-block with its own text shares the line's text
+    // baseline; a replaced box instead sits on it.
+    let mut beside_text_box = false;
+    for style in atoms.iter().filter_map(|&atom| {
+        // An inline-flex box sits alone in an anonymous shrink-to-fit wrapper.
+        let atom = match taffy::TraversePartialTree::child_count(&*taffy_tree, atom) {
+            1 if !id_map.contains_key(&atom) => {
+                taffy::TraversePartialTree::get_child_id(&*taffy_tree, atom, 0)
+            }
+            _ => atom,
+        };
+        let style = styles.get(id_map.get(&atom)?)?;
+        // Plain text may be folded into the box as one shaped item.
+        let has_content = taffy::TraversePartialTree::child_count(&*taffy_tree, atom) > 0
+            || taffy_tree.get_node_context(atom).is_some();
+        Some((style, has_content))
+    }) {
+        match style {
+            (style, _) if style.is_replaced_box || style.has_replaced_sizing => {
+                beside_text_box = false;
+                break;
+            }
+            (style, has_content) => beside_text_box |= style.is_inline_block && has_content,
+        }
+    }
     for &atom in atoms {
         let Some(style) = id_map.get(&atom).and_then(|id| styles.get(id)) else {
             // The parent's own pseudo-elements were built just before its run.
@@ -16825,7 +17063,7 @@ fn align_short_inline_atoms(
                 });
             if let Some(pseudo) = pseudo {
                 let (baseline, line) = *strut.get_or_insert_with(|| inline_strut(parent, engine));
-                align_short_pseudo(atom, pseudo, baseline, line, taffy_tree);
+                align_short_pseudo(atom, pseudo, baseline, line, beside_text_box, taffy_tree);
             }
             continue;
         };
@@ -16878,6 +17116,7 @@ fn align_short_pseudo(
     style: &crate::LayoutStyle,
     baseline: f32,
     line: f32,
+    beside_text_box: bool,
     taffy_tree: &mut TaffyTree<usize>,
 ) -> Option<()> {
     if !style.is_inline_block
@@ -16916,6 +17155,11 @@ fn align_short_pseudo(
     let mut adjusted = current.clone();
     adjusted.margin.top = length(baseline - height - style.margin.bottom);
     adjusted.margin.bottom = length(line - baseline + style.margin.bottom);
+    if beside_text_box {
+        // The adjusted box is one line tall. Center it like the text of the
+        // taller box next to it.
+        adjusted.align_self = Some(taffy::AlignSelf::CENTER);
+    }
     taffy_tree.set_style(atom, adjusted).ok()
 }
 
@@ -17566,7 +17810,7 @@ fn build_children_with_native_float_band(
             }
         }
         if let Some((nodes, _)) = build_in_flow_pseudo(
-            parent_id, kind, pseudo, taffy_tree, words, engine, ifc_items,
+            tree, styles, parent_id, kind, pseudo, taffy_tree, words, engine, ifc_items,
         ) {
             if let Some(style) = pseudo {
                 for node in nodes {
@@ -19527,6 +19771,110 @@ mod tests {
             rect("inline"),
             rect("inline-plain")
         );
+    }
+
+    #[test]
+    fn margins_collapse_through_an_empty_centered_block() {
+        let tree = parse_html(
+            r#"<style>html,body{margin:0}.g{display:grid}.n{margin:24px 0;text-align:center}</style>
+              <div class="g"><div id="a"><div class="n"></div></div></div>
+              <div class="g"><div id="b"><div class="n"><div></div><!-- c --></div></div></div>
+              <div class="g"><div id="c"><div class="n">x</div></div></div>"#,
+        );
+        let laid = layout_dom(&tree, (800.0, 600.0));
+        let height = |id: &str| laid.rects[&tree.get_element_by_id(id).unwrap()].height;
+        assert_eq!(height("a"), 24.0);
+        assert_eq!(height("b"), 24.0);
+        assert!(height("c") > 48.0, "a line of text keeps both margins: {}", height("c"));
+    }
+
+    #[test]
+    fn native_fields_stretch_across_a_flex_container() {
+        let tree = parse_html(
+            r#"<style>html,body{margin:0}.r{display:flex}.r b{width:10px;height:40px}
+                .c{display:flex;flex-direction:column;width:300px}</style>
+              <div class="r"><b></b><input id="text"><select id="select"><option>x</select>
+                <textarea id="area"></textarea><input id="color" type="color">
+                <input id="start" style="align-self:flex-start"><input id="auto" style="margin:auto 0">
+                <input id="fixed" style="height:20px;box-sizing:border-box"></div>
+              <div class="r" style="align-items:center"><b></b><input id="center"></div>
+              <div class="c"><input id="wide"></div>"#,
+        );
+        let laid = layout_dom(&tree, (1600.0, 600.0));
+        let rect = |id: &str| laid.rects[&tree.get_element_by_id(id).unwrap()];
+        for id in ["text", "select", "area"] {
+            assert_eq!(rect(id).height, 40.0, "{id}");
+        }
+        for id in ["color", "start", "auto", "center"] {
+            assert!(rect(id).height < 30.0, "{id}: {}", rect(id).height);
+        }
+        assert_eq!(rect("fixed").height, 20.0);
+        assert_eq!(rect("wide").width, 300.0);
+        assert!(rect("wide").height < 30.0);
+    }
+
+    #[cfg(feature = "paint")]
+    #[test]
+    fn a_space_that_starts_a_text_after_inline_content_is_kept() {
+        let tree = parse_html(
+            r#"<style>html,body{margin:0}img{width:20px;height:10px}
+                .p b::after{content:" - "}</style>
+              <div><img><b>Nota:</b> Para <i id="lead">x</i></div>
+              <div><img><b>Nota: </b>Para <i id="trail">x</i></div>
+              <div><img><b>Nota: </b> Para <i id="both">x</i></div>
+              <div><img><br> Para <i id="break">x</i></div>
+              <div><img><br>Para <i id="break-plain">x</i></div>
+              <div class="p"><img><b>Nota</b><i id="pseudo">x</i></div>
+              <div><img><b>Nota - </b><i id="pseudo-plain">x</i></div>"#,
+        );
+        let laid = layout_dom(&tree, (800.0, 600.0));
+        let x = |id: &str| laid.rects[&tree.get_element_by_id(id).unwrap()].x;
+        assert!((x("lead") - x("trail")).abs() <= 1.0, "{} {}", x("lead"), x("trail"));
+        assert!((x("both") - x("trail")).abs() <= 1.0, "{} {}", x("both"), x("trail"));
+        assert_eq!(x("break"), x("break-plain"));
+        assert!(
+            (x("pseudo") - x("pseudo-plain")).abs() <= 1.0,
+            "{} {}",
+            x("pseudo"),
+            x("pseudo-plain")
+        );
+    }
+
+    #[cfg(feature = "paint")]
+    #[test]
+    fn a_divider_after_a_tall_inline_flex_box_lines_up_with_its_text() {
+        let tree = parse_html(
+            r#"<!doctype html><style>html,body{margin:0}li{display:block;font-size:14px;line-height:20px}
+                a{display:inline-flex;align-items:center;height:32px}
+                li::after{content:"";display:inline-block;width:2px;height:10px;background:red}</style>
+              <ul style="margin:0;padding:0"><li id="tall"><a>expo</a></li><li id="flat">expo</li>
+                <li id="atom" style="display:inline-block"><a>expo</a></li></ul>"#,
+        );
+        let laid = layout_dom(&tree, (800.0, 600.0));
+        let inset = |id: &str| {
+            let host = tree.get_element_by_id(id).unwrap();
+            let bar = laid.generated_boxes.iter().find(|bar| bar.host == host).unwrap();
+            bar.rect.y - laid.rects[&host].y
+        };
+        // The 20px line sits in the middle of the 32px box.
+        assert!((inset("tall") - inset("flat") - 6.0).abs() <= 1.0, "{} {}", inset("tall"), inset("flat"));
+        assert!((inset("atom") - inset("tall")).abs() <= 1.0, "{} {}", inset("atom"), inset("tall"));
+    }
+
+    #[test]
+    fn a_spanning_cell_grows_its_columns_like_the_table_does() {
+        let tree = parse_html(
+            r#"<style>html,body{margin:0}table{border-spacing:0;width:180px}td{padding:0}
+                i{display:inline-block;height:10px}</style>
+              <table><tr><td colspan="2"><div style="width:180px;height:10px"></div></td></tr>
+                <tr><td id="narrow"><i style="width:100px"></i></td>
+                  <td id="wide"><i style="width:50px"></i><i style="width:50px"></i></td></tr></table>"#,
+        );
+        let laid = layout_dom(&tree, (800.0, 600.0));
+        let width = |id: &str| laid.rects[&tree.get_element_by_id(id).unwrap()].width;
+        // 100 is all the first column can use; only the second can still grow.
+        assert!((width("narrow") - 100.0).abs() <= 1.0, "{}", width("narrow"));
+        assert!((width("wide") - 80.0).abs() <= 1.0, "{}", width("wide"));
     }
 
     #[test]

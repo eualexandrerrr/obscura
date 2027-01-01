@@ -3586,14 +3586,13 @@ mod tests {
 
     #[cfg(feature = "render")]
     #[tokio::test(flavor = "current_thread")]
-    async fn capture_methods_do_not_start_default_resource_warmups() {
+    async fn captures_request_a_missing_background_at_most_once() {
         use std::io::{Read as _, Write as _};
-        use std::sync::atomic::{AtomicUsize, Ordering};
 
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let address = listener.local_addr().unwrap();
-        let requests = std::sync::Arc::new(AtomicUsize::new(0));
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let observed = requests.clone();
         std::thread::spawn(move || {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
@@ -3601,8 +3600,10 @@ mod tests {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
                         let mut request = [0u8; 2048];
-                        let _ = stream.read(&mut request);
-                        observed.fetch_add(1, Ordering::SeqCst);
+                        let read = stream.read(&mut request).unwrap_or(0);
+                        let request = String::from_utf8_lossy(&request[..read]).to_string();
+                        let path = request.split_whitespace().nth(1).unwrap_or("").to_string();
+                        observed.lock().unwrap().push(path);
                         let body = br#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"/>"#;
                         let response = format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: image/svg+xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -3667,11 +3668,15 @@ mod tests {
         }
 
         std::thread::sleep(std::time::Duration::from_millis(75));
-        assert_eq!(
-            requests.load(Ordering::SeqCst),
-            0,
-            "capture APIs must observe retained state without initiating network warmup"
+        let mut seen = requests.lock().unwrap().clone();
+        assert!(
+            seen.contains(&"/capture-0.svg".to_string()),
+            "a screenshot must load the background it was missing: {seen:?}"
         );
+        let total = seen.len();
+        seen.sort();
+        seen.dedup();
+        assert_eq!(seen.len(), total, "no capture may request the same background twice");
     }
 
     #[cfg(feature = "render")]

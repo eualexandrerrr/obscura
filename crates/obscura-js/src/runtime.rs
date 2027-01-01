@@ -3332,7 +3332,20 @@ impl ObscuraJsRuntime {
         let mut candidates = Vec::new();
         {
             let mut state = self.state.borrow_mut();
+            let mut left_to_page = false;
             for (url, profile) in found {
+                // The element's own request is already on its way. It only
+                // advances with the page's event loop, so a capture, which
+                // holds the loop, still has to ask for the bytes itself.
+                let generation = state.document_generation;
+                if !force
+                    && state.render_image_in_flight.keys().any(|key| {
+                        key.0 == generation && key.1 == url && key.2 == profile
+                    })
+                {
+                    left_to_page = true;
+                    continue;
+                }
                 let Ok(mut parsed) = url::Url::parse(&url) else { continue };
                 parsed.set_fragment(None);
                 let url = parsed.to_string();
@@ -3349,7 +3362,7 @@ impl ObscuraJsRuntime {
             // A full queue leaves the rest for the next scan.
             let room = MAX_PENDING_RENDER_RESOURCES
                 .saturating_sub(state.render_resource_in_flight.len());
-            state.image_scan = (candidates.len() <= room).then_some(stamp);
+            state.image_scan = (candidates.len() <= room && !left_to_page).then_some(stamp);
         }
         let requests = self.mark_render_resources_in_flight(candidates);
         self.start_render_resource_loads(requests)
