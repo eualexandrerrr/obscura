@@ -394,6 +394,7 @@ async fn handle_with_hit_source(
                             var submitButtonType = submitButton ? ((submitButton.getAttribute('type') || '').toLowerCase()) : '';\
                             if (link) {{\
                                 var href = link.getAttribute('href');\
+                                if (globalThis.__obscura_openLink(link, {ctrl_key} || {meta_key})) return;\
                                 if (href && !href.startsWith('javascript:')) {{\
                                     if (href.startsWith('#')) history.pushState(null, '', href);\
                                     else location.assign(href);\

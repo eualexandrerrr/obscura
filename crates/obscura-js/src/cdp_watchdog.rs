@@ -80,6 +80,7 @@ struct Slot {
     deadline: Option<Instant>,
     handle: IsolateHandle,
     fired: Arc<AtomicBool>,
+    thread: std::thread::ThreadId,
 }
 
 struct Shared {
@@ -166,7 +167,7 @@ pub fn arm_scoped(handle: IsolateHandle, budget: Option<Duration>, scope: Option
     let gen = guard.1;
     let fired = Arc::new(AtomicBool::new(false));
     let deadline = budget.map(|budget| Instant::now() + budget);
-    guard.0.insert(gen, Slot { scope, deadline, handle, fired: fired.clone() });
+    guard.0.insert(gen, Slot { scope, deadline, handle, fired: fired.clone(), thread: std::thread::current().id() });
     // Wake the worker only when it would otherwise sleep past this deadline.
     // Commands normally finish long before their budget, so the worker's
     // current sleep already ends first and a wake per command is wasted: it
@@ -187,6 +188,33 @@ pub fn disarm(armed: Armed) -> bool {
     // No wake: if this was the nearest slot the worker wakes at its old
     // deadline, finds nothing overdue, and recomputes its sleep then.
     armed.fired.load(Ordering::SeqCst)
+}
+
+/// Deadlines armed by this thread stop counting until this is dropped. A page
+/// blocked on a dialog is waiting for a person, not running away.
+pub struct Paused(Vec<(u64, Duration)>);
+
+pub fn pause_current_thread() -> Paused {
+    let thread = std::thread::current().id();
+    let now = Instant::now();
+    let mut guard = shared().state.lock().unwrap();
+    Paused(guard.0.iter_mut().filter(|(_, slot)| slot.thread == thread)
+        .filter_map(|(gen, slot)| {
+            slot.deadline.take().map(|deadline| (*gen, deadline.saturating_duration_since(now)))
+        })
+        .collect())
+}
+
+impl Drop for Paused {
+    fn drop(&mut self) {
+        let s = shared();
+        let now = Instant::now();
+        let mut guard = s.state.lock().unwrap();
+        for (gen, left) in &self.0 {
+            if let Some(slot) = guard.0.get_mut(gen) { slot.deadline = Some(now + *left); }
+        }
+        s.cv.notify_one();
+    }
 }
 
 /// Interrupt only this page's synchronous V8 entry. Whole-phase watchdogs

@@ -52,7 +52,7 @@ pub(crate) struct ExecutionContextRecord {
     pub is_default: bool,
 }
 
-pub(crate) type InterruptRoutes = Arc<std::sync::Mutex<HashMap<String, String>>>;
+pub(crate) type InterruptRoutes = Arc<crate::page_host::ConnectionRoutes>;
 
 #[derive(Clone, Debug)]
 pub(crate) struct AutoAttachEntry {
@@ -63,6 +63,8 @@ pub(crate) struct AutoAttachEntry {
 #[derive(Clone, Debug)]
 pub(crate) struct AutoAttachSubscription {
     pub filter: Option<Vec<AutoAttachEntry>>,
+    /// Hold a window a script opens until the client finishes setting it up.
+    pub wait_for_debugger: bool,
     pub attached_pages: HashMap<String, String>,
 }
 
@@ -114,6 +116,12 @@ pub struct CdpContext<P = Page> {
     pub(crate) pressed_mouse_frames: HashMap<String, u32>,
     pub(crate) hovered_mouse_frames: HashMap<String, Vec<u32>>,
     pub(crate) pending_beforeunload_close: HashMap<String, Option<String>>,
+    /// Pages behind the window ids scripts hold, from `window.open()`.
+    pub(crate) windows: HashMap<u32, String>,
+    /// Which page opened each script-opened page.
+    pub(crate) page_openers: HashMap<String, String>,
+    /// Script-opened pages whose first navigation has not finished.
+    pub(crate) unopened_windows: HashSet<String>,
     #[cfg(feature = "render")]
     pub(crate) screencasts: HashMap<String, ScreencastState>,
     #[cfg(feature = "render")]
@@ -200,6 +208,9 @@ impl<P> CdpContext<P> {
             pressed_mouse_frames: self.pressed_mouse_frames,
             hovered_mouse_frames: self.hovered_mouse_frames,
             pending_beforeunload_close: self.pending_beforeunload_close,
+            windows: self.windows,
+            page_openers: self.page_openers,
+            unopened_windows: self.unopened_windows,
             #[cfg(feature = "render")]
             screencasts: self.screencasts,
             #[cfg(feature = "render")]
@@ -290,6 +301,9 @@ impl CdpContext {
             pressed_mouse_frames: HashMap::new(),
             hovered_mouse_frames: HashMap::new(),
             pending_beforeunload_close: HashMap::new(),
+            windows: HashMap::new(),
+            page_openers: HashMap::new(),
+            unopened_windows: HashSet::new(),
             #[cfg(feature = "render")]
             screencasts: HashMap::new(),
             #[cfg(feature = "render")]
@@ -372,7 +386,11 @@ impl CdpContext {
         };
         self.page_counter += 1;
         let page_id = format!("page-{}", self.page_counter);
+        let host = crate::page_host::ConnectionRoutes::page_host(&self.interrupt_routes, &page_id, &context.id);
+        let downloads = self.interrupt_routes.download_settings(&context.id);
         let mut page = Page::new(page_id.clone(), context);
+        if let Some(host) = host { page.set_host(host); }
+        if downloads.is_some() { page.set_download_policy(crate::downloads::policy(downloads.as_ref())); }
         page.navigate_blank();
         self.pages.push(page);
         self.current_loader_ids
@@ -485,6 +503,10 @@ impl CdpContext {
         self.pressed_mouse_frames.remove(id);
         self.hovered_mouse_frames.remove(id);
         self.pending_beforeunload_close.remove(id);
+        self.windows.retain(|_, page| page != id);
+        self.page_openers.remove(id);
+        self.unopened_windows.remove(id);
+        self.interrupt_routes.release(id);
         let removed_sessions: Vec<String> = self
             .sessions
             .iter()
@@ -1068,6 +1090,9 @@ pub(crate) async fn dispatch_with_deferred(
 
     let result = match domain {
         "Target" => domains::target::handle(method, &req.params, ctx, &req.session_id).await,
+        "Browser" if method == "setDownloadBehavior" => {
+            crate::downloads::configure_browser(&req.params, ctx, &req.session_id)
+        }
         "Browser" => domains::browser::handle(method, &req.params,
             domains::browser::user_agent(&ctx.default_context)).await,
         "Page" => domains::page::handle(method, &req.params, ctx, &req.session_id).await,

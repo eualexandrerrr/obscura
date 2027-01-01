@@ -1085,24 +1085,11 @@ pub fn emit_navigation_events(
     // attachedToTarget and only refresh it on this event. Without it they keep
     // reporting the pre-navigation url/title (about:blank) and never see the
     // loaded page. Emit it browser-level (no sessionId) with the new url/title.
-    let (tic_title, tic_ctx) = ctx
-        .get_page(page_id)
-        .map(|p| (p.title.clone(), p.context.id.clone()))
-        .unwrap_or_default();
-    ctx.pending_events.push(CdpEvent::new(
-        "Target.targetInfoChanged",
-        json!({
-            "targetInfo": {
-                "targetId": page_id,
-                "type": "page",
-                "title": tic_title,
-                "url": page_url,
-                "attached": true,
-                "canAccessOpener": false,
-                "browserContextId": tic_ctx,
-            }
-        }),
-    ));
+    if let Some(page) = ctx.get_page(page_id) {
+        let mut info = super::target::page_target_info(&ctx.page_openers, page, true);
+        info["url"] = json!(page_url);
+        ctx.pending_events.push(CdpEvent::new("Target.targetInfoChanged", json!({"targetInfo": info})));
+    }
     fan_out_network_events(ctx, page_id, session_id, event_start);
 }
 
@@ -1328,6 +1315,34 @@ pub(crate) fn emit_uncommitted_navigation_failure(
     fan_out_network_events(ctx, page_id, session_id, start);
 }
 
+/// Report the load of a target's initial about:blank.
+pub(crate) fn emit_initial_load(
+    ctx: &mut CdpContext, page_id: String, frame_id: String, url: &str, session_id: &Option<String>,
+) {
+    ctx.nav_events_emitted.insert(page_id.clone());
+    let ts = timestamp();
+    ctx.lifecycle_timestamps.insert(page_id.clone(), [Some(ts); 5]);
+    let loader_id = format!("loader-blank-{page_id}");
+    let es = session_id.clone();
+    // Build the frame through the schema-complete helper: generated
+    // CDP clients (chromiumoxide) reject a frameNavigated payload
+    // missing secureContextType/crossOriginIsolatedContextType and
+    // drop the whole connection (#833).
+    let frame = frame_value(&frame_id, None, &loader_id, url, "text/html");
+    let events = vec![
+        CdpEvent { method: "Page.frameNavigated".into(), params: json!({"frame": frame, "type": "Navigation"}), session_id: es.clone() },
+        CdpEvent { method: "Page.lifecycleEvent".into(), params: json!({"frameId": frame_id, "loaderId": loader_id, "name": "commit", "timestamp": ts}), session_id: es.clone() },
+        CdpEvent { method: "Page.lifecycleEvent".into(), params: json!({"frameId": frame_id, "loaderId": loader_id, "name": "DOMContentLoaded", "timestamp": ts}), session_id: es.clone() },
+        CdpEvent { method: "Page.domContentEventFired".into(), params: json!({"timestamp": ts}), session_id: es.clone() },
+        CdpEvent { method: "Page.lifecycleEvent".into(), params: json!({"frameId": frame_id, "loaderId": loader_id, "name": "load", "timestamp": ts}), session_id: es.clone() },
+        CdpEvent { method: "Page.loadEventFired".into(), params: json!({"timestamp": ts}), session_id: es.clone() },
+        CdpEvent { method: "Page.lifecycleEvent".into(), params: json!({"frameId": frame_id, "loaderId": loader_id, "name": "networkAlmostIdle", "timestamp": ts}), session_id: es.clone() },
+        CdpEvent { method: "Page.lifecycleEvent".into(), params: json!({"frameId": frame_id, "loaderId": loader_id, "name": "networkIdle", "timestamp": ts}), session_id: es.clone() },
+        CdpEvent { method: "Page.frameStoppedLoading".into(), params: json!({"frameId": frame_id, "timestamp": ts}), session_id: es },
+    ];
+    ctx.pending_events.extend(events);
+}
+
 /// Parse the `waitUntil` argument that Puppeteer/Playwright pass on
 /// `Page.navigate`.
 pub fn parse_wait_until(params: &Value) -> WaitUntil {
@@ -1373,6 +1388,11 @@ pub(crate) fn navigation_error_message(message: String, blocked: bool) -> String
     message
 }
 
+/// A navigation whose response was saved leaves the document in place.
+pub(crate) fn download_navigation_result(frame_id: &str, loader_id: &str) -> Value {
+    json!({"frameId": frame_id, "loaderId": loader_id, "errorText": "net::ERR_ABORTED", "isDownload": true})
+}
+
 async fn do_navigate(
     url: &str,
     params: &Value,
@@ -1400,6 +1420,7 @@ async fn do_navigate(
     let preload_page = ctx.get_session_page(session_id).ok_or("No page for session")?.id.clone();
     let preload_scripts = ctx.preload_sources_for_page(&preload_page);
 
+    let downloads;
     let (frame_id, loader_id, network_events, page_url, page_id, reached_network_idle, result, committed) = {
         let page = ctx
             .get_session_page_mut(session_id)
@@ -1437,6 +1458,7 @@ async fn do_navigate(
         let network_events: Vec<_> = page.network_events.drain(..).collect();
         let page_url = page.url_string();
         let page_id = page.id.clone();
+        downloads = page.take_captured_downloads();
         (
             frame_id,
             loader_id,
@@ -1448,6 +1470,16 @@ async fn do_navigate(
             committed,
         )
     };
+
+    let became_download = !committed && !downloads.is_empty();
+    ctx.unopened_windows.remove(&page_id);
+    for download in downloads { crate::downloads::deliver(ctx, &page_id, download, true); }
+    if became_download {
+        let method = params.get("__method").and_then(Value::as_str).unwrap_or("GET");
+        emit_uncommitted_navigation_failure(ctx, session_id, &frame_id, &loader_id, url, method,
+            &page_id, false, "net::ERR_ABORTED");
+        return Ok(download_navigation_result(&frame_id, &loader_id));
+    }
 
     if result.is_err() && !committed {
         let error = result.as_ref().unwrap_err();
@@ -1504,28 +1536,7 @@ pub async fn handle(
                 Some((page.id.clone(), page.frame_id.clone(), page.url_string()))
             });
             if let Some((page_id, frame_id, url)) = initial {
-                ctx.nav_events_emitted.insert(page_id.clone());
-                let ts = timestamp();
-                ctx.lifecycle_timestamps.insert(page_id.clone(), [Some(ts); 5]);
-                let loader_id = format!("loader-blank-{page_id}");
-                let es = session_id.clone();
-                // Build the frame through the schema-complete helper: generated
-                // CDP clients (chromiumoxide) reject a frameNavigated payload
-                // missing secureContextType/crossOriginIsolatedContextType and
-                // drop the whole connection (#833).
-                let frame = frame_value(&frame_id, None, &loader_id, &url, "text/html");
-                let events = vec![
-                    CdpEvent { method: "Page.frameNavigated".into(), params: json!({"frame": frame, "type": "Navigation"}), session_id: es.clone() },
-                    CdpEvent { method: "Page.lifecycleEvent".into(), params: json!({"frameId": frame_id, "loaderId": loader_id, "name": "commit", "timestamp": ts}), session_id: es.clone() },
-                    CdpEvent { method: "Page.lifecycleEvent".into(), params: json!({"frameId": frame_id, "loaderId": loader_id, "name": "DOMContentLoaded", "timestamp": ts}), session_id: es.clone() },
-                    CdpEvent { method: "Page.domContentEventFired".into(), params: json!({"timestamp": ts}), session_id: es.clone() },
-                    CdpEvent { method: "Page.lifecycleEvent".into(), params: json!({"frameId": frame_id, "loaderId": loader_id, "name": "load", "timestamp": ts}), session_id: es.clone() },
-                    CdpEvent { method: "Page.loadEventFired".into(), params: json!({"timestamp": ts}), session_id: es.clone() },
-                    CdpEvent { method: "Page.lifecycleEvent".into(), params: json!({"frameId": frame_id, "loaderId": loader_id, "name": "networkAlmostIdle", "timestamp": ts}), session_id: es.clone() },
-                    CdpEvent { method: "Page.lifecycleEvent".into(), params: json!({"frameId": frame_id, "loaderId": loader_id, "name": "networkIdle", "timestamp": ts}), session_id: es.clone() },
-                    CdpEvent { method: "Page.frameStoppedLoading".into(), params: json!({"frameId": frame_id, "timestamp": ts}), session_id: es },
-                ];
-                ctx.pending_events.extend(events);
+                emit_initial_load(ctx, page_id, frame_id, &url, session_id);
             }
             Ok(json!({}))
         }
@@ -1592,7 +1603,12 @@ pub async fn handle(
                 .get(&page.id)
                 .cloned()
                 .unwrap_or_else(|| format!("loader-blank-{}", page.id));
-            Ok(json!({ "frameTree": frame_tree(page, &loader_id) }))
+            let mut tree = frame_tree(page, &loader_id);
+            // Chrome's spelling for a window that has not started its first
+            // navigation. Clients wait for that one instead of taking the
+            // blank document for the page the script opened.
+            if ctx.unopened_windows.contains(&page.id) { tree["frame"]["url"] = json!(":"); }
+            Ok(json!({ "frameTree": tree }))
         }
         "createIsolatedWorld" => {
             let (frame_id_param, world_name, origin, page_id, persist_across_navigation) = {
@@ -1730,9 +1746,7 @@ pub async fn handle(
             Ok(json!({}))
         }
         "setInterceptFileChooserDialog" => Ok(json!({})),
-        // Obscura does not download files to disk, so there is no behavior to
-        // configure; ack it so clients that set it do not warn (issue #340).
-        "setDownloadBehavior" => Ok(json!({})),
+        "setDownloadBehavior" => crate::downloads::configure_page(params, ctx, session_id),
         // Obscura never enforces Content-Security-Policy: it reports no
         // securitypolicyviolation and blocks no resource, so a document's CSP
         // already has no effect on fetches or script execution. There is

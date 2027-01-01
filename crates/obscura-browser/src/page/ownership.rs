@@ -150,6 +150,8 @@ impl Page {
         let navigation_commit_notifier = self.navigation_commit_notifier.take();
         let download_policy = self.download_policy;
         let captured_downloads = take(&mut self.captured_downloads);
+        let host = self.host.take();
+        let queued_navigation = self.queued_navigation.take();
         #[cfg(feature = "stealth")]
         let stealth_client = self.stealth_client.take();
 
@@ -201,6 +203,8 @@ impl Page {
             navigation_commit_notifier,
             download_policy,
             captured_downloads,
+            host,
+            queued_navigation,
             #[cfg(feature = "stealth")]
             stealth_client,
             dom: None,

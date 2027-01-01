@@ -1848,6 +1848,14 @@ impl ObscuraJsRuntime {
         history.current = current;
     }
 
+    pub fn set_host(&self, host: std::sync::Arc<dyn crate::host::PageHost>) {
+        self.state.borrow_mut().host = Some(host);
+    }
+
+    pub fn take_page_requests(&self) -> Vec<crate::host::PageRequest> {
+        std::mem::take(&mut self.state.borrow_mut().page_requests)
+    }
+
     pub fn has_pending_navigation(&self) -> bool {
         self.state.borrow().pending_navigation.is_some()
     }

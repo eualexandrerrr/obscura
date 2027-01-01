@@ -611,6 +611,8 @@ pub struct ObscuraState {
     /// travels with `pending_navigation`, which carries the entry's URL, so
     /// the page can move its cursor instead of appending an entry.
     pub pending_history_traversal: Option<usize>,
+    pub host: Option<Arc<dyn crate::host::PageHost>>,
+    pub page_requests: Vec<crate::host::PageRequest>,
     pub intercept_tx: Option<tokio::sync::mpsc::UnboundedSender<InterceptedRequest>>,
     pub intercept_enabled: bool,
     /// `Fetch.enable` URL patterns. Only matching fetch()/XHR requests are
@@ -972,6 +974,8 @@ impl ObscuraState {
             pending_navigation_reason: "scriptInitiated",
             session_history: SessionHistory::default(),
             pending_history_traversal: None,
+            host: None,
+            page_requests: Vec::new(),
             intercept_tx: None,
             intercept_enabled: false,
             intercept_url_patterns: Vec::new(),
@@ -8822,6 +8826,83 @@ fn op_navigate_post(
     true
 }
 
+// Dialogs, windows and downloads belong to the page, so they always go through
+// the main realm's state even when a frame's script asks.
+fn page_host(state: &OpState) -> Option<Arc<dyn crate::host::PageHost>> {
+    state.borrow::<SharedState>().borrow().host.clone()
+}
+
+fn queue_page_request(state: &OpState, request: crate::host::PageRequest) -> bool {
+    let mut gs = state.borrow::<SharedState>().borrow_mut();
+    if gs.page_requests.len() >= crate::host::MAX_PAGE_REQUESTS { return false; }
+    gs.page_requests.push(request);
+    true
+}
+
+/// "" when nobody can answer, "0" for a dismissal, "1" and the prompt text for
+/// an acceptance. Blocks this thread, as the dialog does in a browser. No state
+/// borrow is held meanwhile.
+#[op2]
+#[string]
+fn op_dialog(
+    state: &OpState,
+    #[string] kind: &str,
+    #[string] message: &str,
+    #[string] default_prompt: &str,
+    #[string] url: &str,
+) -> String {
+    let Some(host) = page_host(state) else { return String::new(); };
+    match host.dialog(crate::host::DialogRequest { kind, message, default_prompt, url }) {
+        None => String::new(),
+        Some(None) => "0".into(),
+        Some(Some(text)) => format!("1{text}"),
+    }
+}
+
+/// Id of the new window, or 0 when the host takes none. An empty url opens a
+/// blank page.
+#[op2]
+fn op_open_window(
+    state: &OpState,
+    #[string] url: &str,
+    #[string] method: &str,
+    #[buffer] body: JsBuffer,
+    #[string] content_type: &str,
+) -> u32 {
+    if !page_host(state).is_some_and(|host| host.accepts_windows()) { return 0; }
+    let window = crate::host::next_window_id();
+    let navigation = (!url.is_empty()).then(|| PendingNavigation {
+        url: url.into(), method: method.into(), body: body.to_vec(),
+        content_type: (!content_type.is_empty()).then(|| content_type.into()),
+    });
+    if queue_page_request(state, crate::host::PageRequest::Open { window, navigation }) { window } else { 0 }
+}
+
+#[op2(fast)]
+fn op_steer_window(state: &OpState, window: u32, #[string] url: &str, close: bool) {
+    queue_page_request(state, if close { crate::host::PageRequest::Close { window } }
+        else { crate::host::PageRequest::Steer { window, url: url.into() } });
+}
+
+#[op2(fast)]
+fn op_close_self(state: &OpState) {
+    if page_host(state).is_some() { queue_page_request(state, crate::host::PageRequest::CloseSelf); }
+}
+
+#[op2]
+fn op_download(
+    state: &OpState,
+    #[string] url: &str,
+    #[string] name: &str,
+    #[buffer] bytes: JsBuffer,
+    has_bytes: bool,
+) -> bool {
+    page_host(state).is_some_and(|host| host.accepts_downloads())
+        && queue_page_request(state, crate::host::PageRequest::Download {
+            url: url.into(), name: name.into(), bytes: has_bytes.then(|| bytes.to_vec()),
+        })
+}
+
 fn frame_message_queue_entry_limit() -> usize {
     std::env::var("OBSCURA_FRAME_MESSAGE_QUEUE_ENTRIES")
         .ok()
@@ -11053,6 +11134,11 @@ pub fn build_extension() -> Extension {
         op_session_storage(),
         op_navigate(),
         op_navigate_post(),
+        op_dialog(),
+        op_open_window(),
+        op_steer_window(),
+        op_close_self(),
+        op_download(),
         op_session_history(),
         op_history_traverse(),
         op_frame_document_ready(),

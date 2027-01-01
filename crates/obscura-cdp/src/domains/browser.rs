@@ -40,7 +40,6 @@ pub async fn handle(method: &str, _params: &Value, user_agent: &str) -> Result<V
                 "windowState": "normal",
             }
         })),
-        "setDownloadBehavior" => Ok(json!({})),
         "getWindowBounds" => Ok(json!({
             "bounds": { "left": 0, "top": 0, "width": 1280, "height": 720, "windowState": "normal" }
         })),

@@ -384,6 +384,10 @@ pub struct Page {
     navigation_commit_notifier: Option<Box<dyn FnOnce() + Send>>,
     download_policy: Option<DownloadPolicy>,
     captured_downloads: Vec<CapturedDownload>,
+    host: Option<Arc<dyn obscura_js::host::PageHost>>,
+    /// First navigation of a window a page opened. It waits here because the
+    /// blank document it starts from has no runtime to hold it.
+    queued_navigation: Option<obscura_js::ops::PendingNavigation>,
     #[cfg(feature = "stealth")]
     pub stealth_client: Option<Arc<StealthHttpClient>>,
 }
@@ -405,6 +409,17 @@ pub struct CapturedDownload {
     pub suggested_filename: Option<String>,
     pub content_type: Option<String>,
     pub bytes: Vec<u8>,
+}
+
+/// Types no browser displays: it saves them even without an attachment header.
+fn is_download_only(content_type: &str) -> bool {
+    let mime = content_type.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
+    matches!(mime.as_str(), "application/octet-stream" | "application/zip" | "application/gzip"
+        | "application/x-gzip" | "application/x-tar" | "application/x-7z-compressed"
+        | "application/vnd.rar" | "application/x-rar-compressed" | "application/java-archive"
+        | "application/x-msdownload" | "application/msword" | "application/vnd.ms-excel"
+        | "application/vnd.android.package-archive")
+        || mime.starts_with("application/vnd.openxmlformats-officedocument.")
 }
 
 const MAX_STYLESHEET_IMPORT_DEPTH: u8 = 4;
@@ -1557,6 +1572,8 @@ impl Page {
             navigation_commit_notifier: None,
             download_policy: None,
             captured_downloads: Vec::new(),
+            host: None,
+            queued_navigation: None,
             #[cfg(feature = "stealth")]
             stealth_client,
         }
@@ -1565,6 +1582,62 @@ impl Page {
     /// Configures `Content-Disposition: attachment` download interception policy.
     pub fn set_download_policy(&mut self, policy: Option<DownloadPolicy>) {
         self.download_policy = policy;
+    }
+
+    /// Connect the page to whoever answers its dialogs and takes its windows
+    /// and downloads.
+    pub fn set_host(&mut self, host: Arc<dyn obscura_js::host::PageHost>) {
+        if let Some(js) = &self.js { js.set_host(host.clone()); }
+        self.host = Some(host);
+    }
+
+    pub fn take_page_requests(&self) -> Vec<obscura_js::host::PageRequest> {
+        self.js.as_ref().map(|js| js.take_page_requests()).unwrap_or_default()
+    }
+
+    pub fn queue_navigation(&mut self, navigation: obscura_js::ops::PendingNavigation) {
+        self.queued_navigation = Some(navigation);
+    }
+
+    pub fn has_queued_navigation(&self) -> bool {
+        self.queued_navigation.is_some()
+    }
+
+    pub fn take_queued_navigation(&mut self) -> Option<(String, String, Vec<u8>, Option<String>)> {
+        self.queued_navigation.take().map(|navigation| (
+            navigation.url, navigation.method, navigation.body, navigation.content_type,
+        ))
+    }
+
+    pub fn has_captured_downloads(&self) -> bool {
+        !self.captured_downloads.is_empty()
+    }
+
+    /// Fetch what an `<a download>` points at, with this document's cookies and
+    /// referrer, leaving the document in place.
+    pub async fn fetch_download(&self, url: &str) -> Result<CapturedDownload, PageError> {
+        let target = Url::parse(url).map_err(|error| PageError::NetworkError(error.to_string()))?;
+        if target.scheme() == "data" {
+            let bytes = decode_data_uri(url).ok_or_else(|| PageError::NetworkError("Invalid data: URL".into()))?;
+            return Ok(CapturedDownload {
+                url: url.to_string(), suggested_filename: None, content_type: None, bytes,
+            });
+        }
+        let response = self.fetch_navigation_from_document(&target, "GET", None, None, self.url.as_ref()).await
+            .map_err(|error| PageError::NetworkError(error.to_string()))?;
+        if !(200..300).contains(&response.status) {
+            return Err(PageError::NetworkError(format!("HTTP {}", response.status)));
+        }
+        let suggested_filename = response.headers.iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("content-disposition"))
+            .and_then(|(_, value)| obscura_net::parse_content_disposition_attachment(value))
+            .flatten();
+        Ok(CapturedDownload {
+            url: url.to_string(),
+            suggested_filename,
+            content_type: response.content_type().map(str::to_string),
+            bytes: response.body,
+        })
     }
 
     /// Drains all intercepted downloads captured on this page.
@@ -2579,6 +2652,7 @@ impl Page {
         if let Some(tx) = &self.intercept_tx {
             rt.set_intercept_tx(tx.clone());
         }
+        if let Some(host) = &self.host { rt.set_host(host.clone()); }
         // Re-apply intercept_enabled: enable_interception()/enable_intercept()
         // called before the first navigation sets this on the Page while the
         // runtime does not exist yet, so the new runtime would otherwise start
@@ -4096,8 +4170,10 @@ impl Page {
         // one slow primary GET plus one slow JS-redirect chain step. Override
         // with `OBSCURA_NAV_TIMEOUT_MS=NN`, or set a page-scoped deadline when
         // the automation request already has an explicit timeout.
+        let downloads = self.captured_downloads.len();
         let result = self.within_navigation_deadline(url_str, wait_until, method, body.as_bytes(), None, "", None).await;
-        if result.is_ok() {
+        // A download leaves the document, and so its history entry, in place.
+        if result.is_ok() && self.captured_downloads.len() == downloads {
             self.push_history(self.url_string());
         }
         result
@@ -4774,7 +4850,8 @@ impl Page {
                 .headers
                 .iter()
                 .find(|(k, _)| k.eq_ignore_ascii_case("content-disposition"))
-                .and_then(|(_, v)| obscura_net::parse_content_disposition_attachment(v));
+                .and_then(|(_, v)| obscura_net::parse_content_disposition_attachment(v))
+                .or_else(|| response.content_type().is_some_and(is_download_only).then_some(None));
             if let Some(suggested_filename) = attachment {
                 if response.body.len() > policy.max_bytes {
                     self.lifecycle = prev_lifecycle;
@@ -6604,13 +6681,14 @@ impl Page {
         content_type: Option<&str>,
     ) -> Result<(), PageError> {
         self.sync_history_updates();
+        let downloads = self.captured_downloads.len();
         let initiator = self.url.clone();
         let source_url = initiator.as_ref().and_then(|source| {
             Url::parse(url).ok().map(|target| navigation_referrer(source, &target))
         }).unwrap_or_default();
         self.within_navigation_deadline(url, crate::lifecycle::WaitUntil::Load,
             method, body, content_type, &source_url, initiator.as_ref()).await?;
-        self.push_history(self.url_string());
+        if self.captured_downloads.len() == downloads { self.push_history(self.url_string()); }
         Ok(())
     }
 

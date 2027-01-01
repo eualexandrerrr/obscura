@@ -1647,33 +1647,13 @@ async fn drive_session(
                     dispatch::drain_binding_calls(&mut ctx);
                     dispatch::drain_frame_events(&mut ctx);
                     forward_pending_events(&mut ctx, connection_reply_tx.as_ref());
-                    if let (Some(reply_tx), Some((session_id, url, method, body, content_type))) = (
-                        connection_reply_tx.as_ref(),
-                        take_live_pending_navigation(&ctx),
-                    ) {
-                        let body_base64 = content_type.as_ref().map(|_| BASE64.encode(&body));
-                        let navigation = json!({
-                            "id": 0,
-                            "method": "Page.navigate",
-                            "params": {"url": url, "__method": method,
-                                "__body": if body_base64.is_none() { String::from_utf8_lossy(&body).into_owned() } else { String::new() },
-                                "__bodyBase64": body_base64, "__contentType": content_type},
-                            "sessionId": session_id,
-                        })
-                        .to_string();
-                        process_with_interception(
-                            &navigation,
-                            &mut ctx,
-                            reply_tx,
-                            &mut rx,
-                            &mut intercept_rx,
-                            &mut intercepted_paused,
-                            &mut deferred,
-                            false,
-                        )
-                        .await;
-                        idle_pages.clear();
-                        runtime_pump_armed = ctx.pages.iter().any(|page| page.has_js());
+                    if let Some(reply_tx) = connection_reply_tx.as_ref() {
+                        if settle_page_requests(&mut ctx, reply_tx, &mut rx, &mut intercept_rx,
+                            &mut intercepted_paused, &mut deferred).await
+                        {
+                            idle_pages.clear();
+                            runtime_pump_armed = ctx.pages.iter().any(|page| page.has_js());
+                        }
                     }
                     // Ready page tasks must not keep this root future running
                     // indefinitely while Tokio's network tasks wait to run.
@@ -1838,23 +1818,9 @@ async fn drive_session(
             }
         }
 
-        if let (Some(reply_tx), Some((session_id, url, method, body, content_type))) = (
-            connection_reply_tx.as_ref(),
-            take_live_pending_navigation(&ctx),
-        ) {
-            let body_base64 = content_type.as_ref().map(|_| BASE64.encode(&body));
-            let navigation = json!({
-                "id": 0,
-                "method": "Page.navigate",
-                "params": {"url": url, "__method": method,
-                    "__body": if body_base64.is_none() { String::from_utf8_lossy(&body).into_owned() } else { String::new() },
-                    "__bodyBase64": body_base64, "__contentType": content_type},
-                "sessionId": session_id,
-            }).to_string();
-            process_with_interception(
-                &navigation, &mut ctx, reply_tx, &mut rx,
-                &mut intercept_rx, &mut intercepted_paused, &mut deferred, false,
-            ).await;
+        if let Some(reply_tx) = connection_reply_tx.as_ref() {
+            settle_page_requests(&mut ctx, reply_tx, &mut rx, &mut intercept_rx,
+                &mut intercepted_paused, &mut deferred).await;
         }
 
         // Dispatch may have created pages or scheduled work on an idle page.
@@ -2177,11 +2143,11 @@ fn sync_live_page_background_events(ctx: &mut CdpContext) {
 }
 
 fn take_live_pending_navigation(
-    ctx: &CdpContext,
+    ctx: &mut CdpContext,
 ) -> Option<(String, String, String, Vec<u8>, Option<String>)> {
     // With several live pages, a pending navigation may belong to any of them,
     // not just the first live page — scan until one yields a navigation (#872).
-    for page in ctx.pages.iter().filter(|page| page.has_js()) {
+    for page in ctx.pages.iter_mut().filter(|page| page.has_js() || page.has_queued_navigation()) {
         let Some(session_id) = ctx
             .sessions
             .iter()
@@ -2190,11 +2156,48 @@ fn take_live_pending_navigation(
         else {
             continue;
         };
-        if let Some((url, method, body, content_type)) = page.take_pending_navigation_request() {
+        if ctx.interrupt_routes.holds(&page.id) { continue; }
+        let navigation = page.take_queued_navigation().or_else(|| page.take_pending_navigation_request());
+        if let Some((url, method, body, content_type)) = navigation {
             return Some((session_id, url, method, body, content_type));
         }
     }
     None
+}
+
+/// Serve what pages asked for, then follow the navigation one of them started.
+/// Newly opened windows are followed too, so a click that opens several does
+/// not depend on later page activity. Returns whether anything navigated.
+async fn settle_page_requests(
+    ctx: &mut CdpContext,
+    reply_tx: &mpsc::UnboundedSender<String>,
+    rx: &mut mpsc::UnboundedReceiver<ServerMessage>,
+    intercept_rx: &mut Option<mpsc::UnboundedReceiver<obscura_js::ops::InterceptedRequest>>,
+    intercepted_paused: &mut HashMap<String, PausedIntercept>,
+    deferred: &mut std::collections::VecDeque<ServerMessage>,
+) -> bool {
+    let mut navigated = false;
+    loop {
+        crate::page_host::serve_page_requests(ctx).await;
+        forward_pending_events(ctx, Some(reply_tx));
+        let Some((session_id, url, method, body, content_type)) = take_live_pending_navigation(ctx) else {
+            return navigated;
+        };
+        let body_base64 = content_type.as_ref().map(|_| BASE64.encode(&body));
+        let navigation = json!({
+            "id": 0,
+            "method": "Page.navigate",
+            "params": {"url": url, "__method": method,
+                "__body": if body_base64.is_none() { String::from_utf8_lossy(&body).into_owned() } else { String::new() },
+                "__bodyBase64": body_base64, "__contentType": content_type},
+            "sessionId": session_id,
+        }).to_string();
+        process_with_interception(
+            &navigation, ctx, reply_tx, rx, intercept_rx, intercepted_paused, deferred, false,
+        ).await;
+        navigated = true;
+        if !ctx.pages.iter().any(|page| page.has_queued_navigation()) { return navigated; }
+    }
 }
 
 fn forward_pending_events(
@@ -2792,6 +2795,8 @@ async fn process_navigation(
         .then(|| loader_id.clone());
     let navigation_error = navigate_result.as_ref().err().cloned();
     let page_url = page.url_string();
+    let downloads = page.take_captured_downloads();
+    let became_download = !committed && !downloads.is_empty();
     if committed {
         loader_id = network_events.iter().rev().find(|event| event.resource_type == "Document" && event.url == page_url
             && event.request_id.strip_prefix(&page_id).is_some_and(|suffix| suffix.starts_with('.')))
@@ -2811,7 +2816,9 @@ async fn process_navigation(
     } else { match navigate_result {
         Ok(()) => crate::types::CdpResponse::success(
             req.id,
-            if is_reload { json!({}) } else { json!({"frameId": frame_id, "loaderId": loader_id}) },
+            if is_reload { json!({}) }
+            else if became_download { crate::domains::page::download_navigation_result(&frame_id, &loader_id) }
+            else { json!({"frameId": frame_id, "loaderId": loader_id}) },
             req.session_id.clone(),
         ),
         Err(e) => crate::types::CdpResponse::error(req.id, -32000, e, req.session_id.clone()),
@@ -2828,12 +2835,19 @@ async fn process_navigation(
     // makes `page.goto()` resolve to a Response, and the #192 per-isolated-
     // world fresh context ids. Pushes to `ctx.pending_events`; we then drain
     // to the WS reply channel.
-    if !committed && (cancelled || navigation_error.is_some()) {
+    for download in downloads { crate::downloads::deliver(ctx, &page_id_for_events, download, true); }
+    let first_in_window = ctx.unopened_windows.remove(&page_id_for_events);
+    if !committed && (cancelled || became_download || navigation_error.is_some()) {
         let error = navigation_error.as_deref().unwrap_or("net::ERR_ABORTED");
         let error = error.strip_prefix("Network error: ").unwrap_or(error);
         let error_text = if error.starts_with("net::ERR_") { error } else { "net::ERR_FAILED" };
         crate::domains::page::emit_uncommitted_navigation_failure(ctx, &session_for_events, &frame_id,
             &loader_id, &navigation_url, &navigation_method, &page_id_for_events, document_request_started, error_text);
+        // A window whose first document never came keeps its blank one.
+        if first_in_window {
+            crate::domains::page::emit_initial_load(ctx, page_id_for_events.clone(), frame_id.clone(),
+                &page_url, &session_for_events);
+        }
     } else {
         if let Some(request_id) = &failed_document {
             let error = if cancelled { "net::ERR_ABORTED" }
@@ -3013,6 +3027,7 @@ async fn process_parsed_cdp_message(
     } else {
         dispatch::dispatch(&req, ctx).await
     };
+    crate::page_host::serve_page_requests(ctx).await;
     service_live_page_render_resources(ctx);
 
     // Chromium CDP semantics: events emitted as a side-effect of a command
@@ -3080,6 +3095,10 @@ fn fast_path_response(
 ) -> Option<(String, bool)> {
     let req: CdpRequest = serde_json::from_str(text).ok()?;
 
+    if let Some(response) = routes.observe(&req) {
+        return serde_json::to_string(&response).ok().map(|response| (response, false));
+    }
+
     if req.method == "Runtime.terminateExecution" {
         let routes = routes.lock().unwrap();
         let page = req.session_id.as_ref().and_then(|session| routes.get(session));
@@ -3099,6 +3118,8 @@ fn fast_path_response(
 
     let result = match req.method.as_str() {
         "Browser.close" => Some(json!({})),
+        // Only a held window has something to run.
+        "Runtime.runIfWaitingForDebugger" if routes.holds_session(&req.session_id) => None,
         "Network.enable" | "Network.setCacheDisabled" | "Network.setRequestInterception" |
         "Page.setInterceptFileChooserDialog" |
         "Runtime.runIfWaitingForDebugger" | "Runtime.discardConsoleEntries" |
@@ -3111,7 +3132,7 @@ fn fast_path_response(
         "Browser.getVersion" => {
             Some(crate::domains::browser::version(user_agent))
         }
-        "Browser.setDownloadBehavior" | "Browser.getWindowBounds" => {
+        "Browser.getWindowBounds" => {
             Some(json!({}))
         }
         _ => None,
@@ -3185,6 +3206,14 @@ async fn handle_connection_ws(
 
     let (reply_tx, mut reply_rx) = mpsc::unbounded_channel::<String>();
 
+    interrupt_routes.connect(reply_tx.clone());
+    // Also when this future is dropped: a page blocked on a dialog would keep
+    // the connection thread, and so its shutdown, waiting.
+    struct Disconnect(crate::dispatch::InterruptRoutes);
+    impl Drop for Disconnect {
+        fn drop(&mut self) { self.0.disconnect(); }
+    }
+    let _disconnect = Disconnect(interrupt_routes.clone());
     let _ = msg_tx.send(ServerMessage::NewConnection {
         reply_tx: reply_tx.clone(),
     });
@@ -3692,6 +3721,7 @@ mod tests {
                 ctx.attach_session("parent".into(), "browser".into());
                 ctx.auto_attach.insert(Some("parent".into()), crate::dispatch::AutoAttachSubscription {
                     filter: None,
+                    wait_for_debugger: false,
                     attached_pages: HashMap::from([(page.clone(), "guard".into())]),
                 });
             }

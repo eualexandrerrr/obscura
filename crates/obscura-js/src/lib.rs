@@ -1,5 +1,6 @@
 pub mod cdp_watchdog;
 pub mod frame;
+pub mod host;
 mod import_map;
 pub mod indexed_db;
 pub mod markdown;

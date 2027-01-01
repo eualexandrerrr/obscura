@@ -1,8 +1,65 @@
+use std::collections::HashMap;
+
+use obscura_js::ops::PendingNavigation;
 use serde_json::{json, Value};
 
 use crate::dispatch::{AutoAttachEntry, AutoAttachSubscription, CdpContext};
 use crate::types::CdpEvent;
 use crate::util::url_is_file_scheme;
+
+pub(crate) fn page_target_info(
+    openers: &HashMap<String, String>, page: &obscura_browser::Page, attached: bool,
+) -> Value {
+    let mut info = json!({
+        "targetId": page.id,
+        "type": "page",
+        "title": page.title,
+        "url": page.url_string(),
+        "attached": attached,
+        "canAccessOpener": false,
+        "browserContextId": page.context.id,
+    });
+    if let Some(opener) = openers.get(&page.id) {
+        info["openerId"] = json!(opener);
+        info["canAccessOpener"] = json!(true);
+    }
+    info
+}
+
+/// Create the page behind a `window.open()` or a link to a new window, and
+/// announce it. Its first navigation waits until the client is ready for it.
+pub(crate) fn open_window(
+    ctx: &mut CdpContext, opener_id: &str, window: u32, navigation: Option<PendingNavigation>,
+) {
+    let Some(opener) = ctx.get_page_mut(opener_id) else { return; };
+    let navigation = navigation.filter(|target| !opener.reject_page_initiated_file_navigation(&target.url));
+    let context_id = opener.context.id.clone();
+    let Ok(page_id) = ctx.create_page_in_context(Some(&context_id)) else { return; };
+    ctx.windows.insert(window, page_id.clone());
+    ctx.page_openers.insert(page_id.clone(), opener_id.to_string());
+    let opens_document = navigation.is_some();
+    if let Some(page) = ctx.get_page_mut(&page_id) {
+        match navigation {
+            Some(navigation) => page.queue_navigation(navigation),
+            None => page.push_history(page.url_string()),
+        }
+    }
+    if opens_document {
+        ctx.unopened_windows.insert(page_id.clone());
+        ctx.nav_events_emitted.insert(page_id.clone());
+    }
+    announce_page(ctx, &page_id);
+}
+
+fn announce_page(ctx: &mut CdpContext, page_id: &str) {
+    if let Some(page) = ctx.get_page(page_id) {
+        let info = page_target_info(&ctx.page_openers, page, false);
+        ctx.pending_events.push(CdpEvent::new("Target.targetCreated", json!({"targetInfo": info})));
+    }
+    for subscriber in sorted_page_auto_attach_subscribers(ctx) {
+        auto_attach_page(ctx, &subscriber, page_id);
+    }
+}
 
 fn parse_target_filter(params: &Value) -> Result<Option<Vec<AutoAttachEntry>>, String> {
     let Some(raw) = params.get("filter") else {
@@ -82,6 +139,7 @@ fn updated_subscription(params: &Value) -> Result<Option<AutoAttachSubscription>
         Some(false) => Ok(None),
         Some(true) => Ok(Some(AutoAttachSubscription {
             filter: parse_target_filter(params)?,
+            wait_for_debugger: params.get("waitForDebuggerOnStart").and_then(Value::as_bool) == Some(true),
             attached_pages: Default::default(),
         })),
         None => Err("autoAttach boolean required".into()),
@@ -126,22 +184,17 @@ fn auto_attach_page(ctx: &mut CdpContext, subscriber: &Option<String>, page_id: 
     }
     let session_id = ctx.next_target_session(page_id);
     ctx.attach_session(session_id.clone(), page_id.to_string());
+    let mut waiting = false;
     if let Some(sub) = ctx.auto_attach.get_mut(subscriber) {
+        waiting = sub.wait_for_debugger && ctx.unopened_windows.contains(page_id);
+        if waiting { ctx.interrupt_routes.hold(page_id); }
         sub.attached_pages.insert(page_id.to_string(), session_id.clone());
     }
     if let Some(page) = ctx.get_page(page_id) {
         let params = json!({
             "sessionId": session_id,
-            "targetInfo": {
-                "targetId": page_id,
-                "type": "page",
-                "title": page.title,
-                "url": page.url_string(),
-                "attached": true,
-                "canAccessOpener": false,
-                "browserContextId": page.context.id,
-            },
-            "waitingForDebugger": false,
+            "targetInfo": page_target_info(&ctx.page_openers, page, true),
+            "waitingForDebugger": waiting,
         });
         let event = match subscriber {
             Some(parent) => CdpEvent::with_session("Target.attachedToTarget", params, parent.clone()),
@@ -189,15 +242,7 @@ pub async fn handle(
                 ctx.pending_events.push(CdpEvent::new(
                     "Target.targetCreated",
                     json!({
-                        "targetInfo": {
-                            "targetId": page.id,
-                            "type": "page",
-                            "title": page.title,
-                            "url": page.url_string(),
-                            "attached": attached,
-                            "canAccessOpener": false,
-                            "browserContextId": page.context.id,
-                        }
+                        "targetInfo": page_target_info(&ctx.page_openers, page, attached)
                     }),
                 ));
             }
@@ -209,15 +254,7 @@ pub async fn handle(
                 .iter()
                 .map(|page| {
                     let attached = ctx.sessions.values().any(|pid| pid == &page.id);
-                    json!({
-                        "targetId": page.id,
-                        "type": "page",
-                        "title": page.title,
-                        "url": page.url_string(),
-                        "attached": attached,
-                        "canAccessOpener": false,
-                        "browserContextId": page.context.id,
-                    })
+                    page_target_info(&ctx.page_openers, page, attached)
                 })
                 .collect();
             Ok(json!({ "targetInfos": targets }))
@@ -271,26 +308,7 @@ pub async fn handle(
                 ctx.commit_default_context(&page_id, &frame_id, &origin);
             }
 
-            if let Some(page) = ctx.get_page(&page_id) {
-                ctx.pending_events.push(CdpEvent::new(
-                    "Target.targetCreated",
-                    json!({
-                        "targetInfo": {
-                            "targetId": page_id,
-                            "type": "page",
-                            "title": page.title,
-                            "url": page.url_string(),
-                            "attached": false,
-                            "canAccessOpener": false,
-                            "browserContextId": page.context.id,
-                        }
-                    }),
-                ));
-            }
-
-            for subscriber in sorted_page_auto_attach_subscribers(ctx) {
-                auto_attach_page(ctx, &subscriber, &page_id);
-            }
+            announce_page(ctx, &page_id);
 
             Ok(json!({ "targetId": page_id }))
         }
@@ -334,15 +352,7 @@ pub async fn handle(
             if let Some(page) = ctx.get_page(target_id) {
                 let params = json!({
                     "sessionId": session_id,
-                    "targetInfo": {
-                        "targetId": target_id,
-                        "type": "page",
-                        "title": page.title,
-                        "url": page.url_string(),
-                        "attached": true,
-                        "canAccessOpener": false,
-                        "browserContextId": page.context.id,
-                    },
+                    "targetInfo": page_target_info(&ctx.page_openers, page, true),
                     "waitingForDebugger": false,
                 });
                 let event = match parent_session_id {
@@ -458,15 +468,7 @@ pub async fn handle(
                     let page = ctx.get_page(id).ok_or("Target not found")?;
                     let attached = ctx.sessions.values().any(|pid| pid == id);
                     Ok(json!({
-                        "targetInfo": {
-                            "targetId": id,
-                            "type": "page",
-                            "title": page.title,
-                            "url": page.url_string(),
-                            "attached": attached,
-                            "canAccessOpener": false,
-                            "browserContextId": page.context.id,
-                        }
+                        "targetInfo": page_target_info(&ctx.page_openers, page, attached)
                     }))
                 }
                 None => {

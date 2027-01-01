@@ -618,7 +618,10 @@ pub async fn handle(
             }
             Ok(json!({}))
         }
-        "runIfWaitingForDebugger" => Ok(json!({})),
+        "runIfWaitingForDebugger" => {
+            if let Some(page) = ctx.get_session_page(session_id) { ctx.interrupt_routes.release(&page.id); }
+            Ok(json!({}))
+        }
         "getExceptionDetails" => Ok(json!({ "exceptionDetails": null })),
         "discardConsoleEntries" => Ok(json!({})),
         _ => Err(format!("Unknown Runtime method: {}", method)),

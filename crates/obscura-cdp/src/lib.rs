@@ -3,6 +3,8 @@ pub mod dispatch;
 pub mod types;
 pub mod domains;
 pub mod cookie_params;
+pub(crate) mod downloads;
+pub(crate) mod page_host;
 pub(crate) mod util;
 
 #[cfg(test)]

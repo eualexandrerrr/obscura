@@ -34,7 +34,7 @@ const __obscuraCore = globalThis.Deno.core;
     '__obscura_frameObjects', '__obscura_frameElements', '__obscura_deliverMessage',
     '__obscura_liveFrameIds', '__obscura_forgetFrame',
     '__obscuraHistory',
-    '__obscura_registerLinkedStylesheet', '__obscura_activateLabel',
+    '__obscura_registerLinkedStylesheet', '__obscura_activateLabel', '__obscura_openLink',
     '__obscura_isDisabled', '__obscura_labeledControl', '__obscura_interactiveHost',
     '__obscura_inputChecked', '__obscura_setInputChecked',
     '__obscura_inputIndeterminate', '__obscura_setInputIndeterminate',
@@ -4702,7 +4702,94 @@ globalThis.__obscura_interactiveHost = function(el) {
 };
 // Frozen so page script can neither replace the helpers to suppress or fake
 // label activation, nor delete them and make later clicks throw.
-for (const _name of ['__obscura_activateLabel', '__obscura_activateSummary', '__obscura_isDisabled',
+// Window proxies by target name, so a second open() reuses the first window.
+const _namedWindows = new Map();
+const _blobObjects = new Map();
+const _noBytes = new Uint8Array(0);
+
+// The iframe a target name points at, if this document has one.
+function _targetFrame(target, owner) {
+  for (const frame of owner.getElementsByTagName('iframe')) {
+    if (frame.getAttribute('name') === target && frame.namespaceURI === 'http://www.w3.org/1999/xhtml') return frame;
+  }
+  return null;
+}
+function _opensNewWindow(target, owner) {
+  const name = target.toLowerCase();
+  if (!name || name === '_self' || name === '_parent' || name === '_top') return false;
+  return name === '_blank' || (target !== globalThis.name && !_targetFrame(target, owner));
+}
+function _windowProxy(id, name) {
+  let href = 'about:blank';
+  const go = (url) => {
+    if (proxy.closed) return;
+    href = _resolveUrl(url);
+    __obscuraCore.ops.op_steer_window(id, href, false);
+  };
+  const location = {
+    get href() { return href; },
+    set href(url) { go(url); },
+    assign(url) { go(url); },
+    replace(url) { go(url); },
+    reload() {},
+    toString() { return href; },
+  };
+  const proxy = {
+    closed: false, name, opener: globalThis,
+    get location() { return location; },
+    set location(url) { go(url); },
+    focus() {}, blur() {}, postMessage() {},
+    close() {
+      if (proxy.closed) return;
+      proxy.closed = true;
+      if (_namedWindows.get(name) === proxy) _namedWindows.delete(name);
+      __obscuraCore.ops.op_steer_window(id, '', true);
+    },
+  };
+  return proxy;
+}
+// Ask the host for a window. Null when it takes none, and the caller falls back
+// to what a page without windows does.
+function _requestWindow(url, target, method = 'GET', body = _noBytes, contentType = '') {
+  const named = target && target.toLowerCase() !== '_blank';
+  const existing = named ? _namedWindows.get(target) : null;
+  if (existing && !existing.closed && method === 'GET') {
+    if (url) existing.location = url;
+    return existing;
+  }
+  if (/^javascript:/i.test(url) || url === 'about:blank') url = '';
+  const id = __obscuraCore.ops.op_open_window(url, method, body, contentType);
+  if (!id) return null;
+  const proxy = _windowProxy(id, named ? target : '');
+  if (named) _namedWindows.set(target, proxy);
+  return proxy;
+}
+function _downloadLink(url, name) {
+  if (url.startsWith('blob:')) {
+    const bytes = _blobObjects.get(url)?._bytes;
+    return !!bytes && __obscuraCore.ops.op_download(url, name, bytes, true);
+  }
+  let parsed;
+  try { parsed = new URL(url); } catch (e) { return false; }
+  // Cross-origin links ignore the attribute and navigate, as in Chrome.
+  if (parsed.protocol !== 'data:' && parsed.origin !== globalThis.location.origin) return false;
+  return __obscuraCore.ops.op_download(url, name, _noBytes, false);
+}
+// Follow a link that leaves this document alone: a download or a new window.
+// False when the caller should navigate the page itself.
+globalThis.__obscura_openLink = function(link, newWindow) {
+  const href = link.getAttribute('href');
+  if (!href || /^\s*javascript:/i.test(href)) return false;
+  const url = _resolveUrl(href);
+  const name = link.getAttribute('download');
+  if (name !== null && _downloadLink(url, name)) return true;
+  const owner = link.ownerDocument || document;
+  const target = (link.getAttribute('target') ??
+    owner.querySelector('base[target]')?.getAttribute('target') ?? '').trim();
+  if (!newWindow && !_opensNewWindow(target, owner)) return false;
+  return _requestWindow(url, newWindow ? '_blank' : target) !== null;
+};
+for (const _name of ['__obscura_activateLabel', '__obscura_activateSummary', '__obscura_isDisabled', '__obscura_openLink',
                      '__obscura_labeledControl', '__obscura_interactiveHost',
                      '__obscura_inputChecked', '__obscura_setInputChecked',
                      '__obscura_inputIndeterminate', '__obscura_setInputIndeterminate']) {
@@ -5918,6 +6005,7 @@ class Element extends Node {
       const link = this.tagName === 'A' ? this : (this.closest ? this.closest('a[href]') : null);
       if (link) {
         const href = link.getAttribute('href');
+        if (globalThis.__obscura_openLink(link, false)) return;
         if (href && !href.startsWith('javascript:')) {
           __locationNavigate(href, false, 'anchorClick');
           return;
@@ -6800,6 +6888,12 @@ class Element extends Node {
           return;
         }
       }
+    }
+    if (_opensNewWindow(target, owner)) {
+      const post = multipart ? _formDataToMultipart(new _nativeFormData(this, submitter ?? undefined)) : null;
+      const body = post ? post.body : method === 'POST' ? new TextEncoder().encode(encoded) : _noBytes;
+      const type = post ? 'multipart/form-data; boundary=' + post.boundary : '';
+      if (_requestWindow(targetUrl, target, method === 'POST' ? 'POST' : 'GET', body, type)) return;
     }
     if (multipart && _realmFrameId) {
       throw new DOMException('Multipart form submission from frames is not supported.', 'NotSupportedError');
@@ -22800,6 +22894,7 @@ URL.createObjectURL = function(blob) {
           return (c === 'x' ? r : (r & 0x3) | 0x8).toString(16);
         });
     const id = 'blob:' + origin + '/' + uuid;
+    _blobObjects.set(id, blob);
     // Store synchronously so a Worker built from the blob URL in the same
     // tick sees its source. Blob-URL Worker construction is synchronous in
     // real browsers; the previous async blob.text().then() store raced the
@@ -22821,6 +22916,7 @@ URL.createObjectURL = function(blob) {
 };
 URL.revokeObjectURL = function(url) {
   delete globalThis.__blobStore[url];
+  _blobObjects.delete(`${url}`);
 };
 
 // Window-level scrolling (issue #468). #431 gave elements functional
@@ -22889,11 +22985,35 @@ for (const [name, offset] of [
 globalThis.focus = function() {}; _markNative(globalThis.focus);
 globalThis.blur = function() {}; _markNative(globalThis.blur);
 globalThis.print = function() {}; _markNative(globalThis.print);
-globalThis.alert = function() {}; _markNative(globalThis.alert);
-globalThis.confirm = function() { return false; }; _markNative(globalThis.confirm);
-globalThis.prompt = function() { return null; }; _markNative(globalThis.prompt);
-globalThis.open = function() { return null; }; _markNative(globalThis.open);
-globalThis.close = function() {}; _markNative(globalThis.close);
+// With nobody to answer, alert() returns at once, confirm() is false and
+// prompt() is null.
+function _dialog(kind, message, defaultPrompt) {
+  return __obscuraCore.ops.op_dialog(kind, message, defaultPrompt, __currentUrl());
+}
+globalThis.alert = function(message) { _dialog('alert', arguments.length ? `${message}` : '', ''); }; _markNative(globalThis.alert);
+globalThis.confirm = function(message) { return _dialog('confirm', message === undefined ? '' : `${message}`, '').startsWith('1'); }; _markNative(globalThis.confirm);
+globalThis.prompt = function(message, value) {
+  const answer = _dialog('prompt', message === undefined ? '' : `${message}`, value === undefined ? '' : `${value}`);
+  return answer.startsWith('1') ? answer.slice(1) : null;
+}; _markNative(globalThis.prompt);
+globalThis.open = function(url, target, features) {
+  url = url === undefined ? '' : `${url}`;
+  target = target === undefined ? '_blank' : `${target}`;
+  features = features == null ? '' : `${features}`;
+  const href = url ? _resolveUrl(url) : '';
+  if (target && !_opensNewWindow(target, document)) {
+    const frame = _targetFrame(target, document);
+    if (frame) {
+      if (href) frame._loadIframeSrc(href, { method: 'GET', body: '' });
+      return frame.contentWindow;
+    }
+    if (href) __locationNavigate(href, false);
+    return globalThis;
+  }
+  const opened = _requestWindow(href, target);
+  return /\bno(opener|referrer)\b(?!\s*=\s*(0|no|false))/i.test(features) ? null : opened;
+}; _markNative(globalThis.open);
+globalThis.close = function() { __obscuraCore.ops.op_close_self(); }; _markNative(globalThis.close);
 globalThis.stop = function() {}; _markNative(globalThis.stop);
 // `window.postMessage` targets this same window. It was a no-op, so a page
 // that posted to itself and waited for the `message` event waited forever.
