@@ -1,3 +1,5 @@
+> **Sobre este fork.** Derivado de [h4ckf0r0day/obscura](https://github.com/h4ckf0r0day/obscura), licença Apache-2.0, todo o crédito ao projeto original e a quem contribui com ele. O ramo `nosso` junta consertos para uso com agentes (diálogos, abas, quadros, arquivos, downloads e conexões ao vivo). Alguns vieram de propostas abertas no original: [#1801](https://github.com/h4ckf0r0day/obscura/pull/1801), [#1937](https://github.com/h4ckf0r0day/obscura/pull/1937), [#1407](https://github.com/h4ckf0r0day/obscura/pull/1407) e [#2183](https://github.com/h4ckf0r0day/obscura/pull/2183).
+
 <p align="center">
   <img src="https://raw.githubusercontent.com/h4ckf0r0day/obscura/main/assets/icon.png" alt="Obscura" width="80" />
 </p>

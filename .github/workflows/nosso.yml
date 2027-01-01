@@ -1,0 +1,66 @@
+# Compila e testa o ramo deste fork. Separado dos fluxos do projeto original para não conflitar ao atualizar.
+name: Nosso
+
+on:
+  push:
+    branches: [nosso]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nosso-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  binario:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          shared-key: nosso-binario
+          cache-on-failure: true
+      - name: Conserta cache incompleto do V8
+        run: |
+          if [[ ! -s target/release/gn_out/obj/librusty_v8.a ]]; then
+            rm -f -- target/release/gn_out/obj/librusty_v8.a target/release/gn_out/obj/librusty_v8.sum
+            cargo clean --release -p v8
+          fi
+      - run: cargo build --release -p obscura-cli --bins --features render
+      - uses: actions/upload-artifact@v4
+        with:
+          name: obscura-linux-x86_64
+          path: |
+            target/release/obscura
+            target/release/obscura-worker
+          retention-days: 14
+
+  testes:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
+      - uses: taiki-e/install-action@b20dedce73af6905cdc30d6611090c9b67557c8d # v2
+        with:
+          tool: nextest
+          fallback: none
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          shared-key: nosso-testes
+          cache-on-failure: true
+      - name: Conserta cache incompleto do V8
+        run: |
+          if [[ ! -s target/release/gn_out/obj/librusty_v8.a ]]; then
+            rm -f -- target/release/gn_out/obj/librusty_v8.a target/release/gn_out/obj/librusty_v8.sum
+            cargo clean --release -p v8
+          fi
+      - run: cargo nextest run --release --features render --no-fail-fast
